@@ -1,0 +1,9 @@
+version: v2
+inputs:
+  - directory: proto
+plugins:
+  # Runs the plugin version pinned in go.mod, so nothing is installed globally
+  # and no .proto files leave this machine.
+  - local: ["go", "tool", "protoc-gen-go"]
+    out: proto
+    opt: paths=source_relative

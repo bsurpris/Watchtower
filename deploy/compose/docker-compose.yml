@@ -1,0 +1,103 @@
+# Local development stack. Ports are bound to 127.0.0.1 only, and the default
+# database password is for local use only.
+name: watchtower
+
+# Shared by the Go services.
+x-service: &service
+  restart: unless-stopped
+  init: true
+
+x-build: &build
+  context: ../..
+  dockerfile: deploy/Dockerfile
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.1
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      # "internal" is for containers, "external" for programs on the host.
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "127.0.0.1:19092:19092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -qE 'Healthy:.+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  timescaledb:
+    image: timescale/timescaledb:2.32.2-pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-watchtower}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-watchtower}
+      POSTGRES_DB: ${POSTGRES_DB:-watchtower}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - timescale-data:/var/lib/postgresql/data
+    healthcheck:
+      # -h forces TCP, which stays closed while the database is initialising.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  agent:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: agent } }
+    ports: ["127.0.0.1:8081:8081"]
+
+  ingest:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: ingest } }
+    ports: ["127.0.0.1:8082:8082"]
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    depends_on:
+      redpanda: { condition: service_healthy }
+
+  worker:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: worker } }
+    ports: ["127.0.0.1:8083:8083"]
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    depends_on:
+      redpanda: { condition: service_healthy }
+
+  storaged:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: storaged } }
+    ports: ["127.0.0.1:8084:8084"]
+    volumes:
+      - storaged-data:/var/lib/watchtower
+
+  query:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: query } }
+    ports: ["127.0.0.1:8085:8085"]
+
+  alerter:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: alerter } }
+    ports: ["127.0.0.1:8086:8086"]
+
+  # Not started by default: docker compose --profile load up
+  loadgen:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: loadgen } }
+    ports: ["127.0.0.1:8087:8087"]
+    profiles: [load]
+
+volumes:
+  redpanda-data:
+  timescale-data:
+  storaged-data:

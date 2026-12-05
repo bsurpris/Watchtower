@@ -1,0 +1,7 @@
+.git
+.claude
+.env
+**/.env
+bin
+deploy/compose
+deploy/k8s

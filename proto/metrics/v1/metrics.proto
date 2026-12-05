@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package metrics.v1;
+
+option go_package = "watchtower/proto/metrics/v1;metricsv1";
+
+// Label is one dimension of a series, for example host=web-1.
+message Label {
+  string name = 1;
+  string value = 2;
+}
+
+// Sample is a single measurement.
+message Sample {
+  int64 timestamp_ms = 1;
+  double value = 2;
+}
+
+// TimeSeries is a metric name and label set with its samples.
+message TimeSeries {
+  string metric = 1;
+  repeated Label labels = 2;
+  repeated Sample samples = 3;
+}
+
+// MetricBatch is a group of series belonging to one tenant.
+message MetricBatch {
+  string tenant_id = 1;
+  repeated TimeSeries series = 2;
+}
