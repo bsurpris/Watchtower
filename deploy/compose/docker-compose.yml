@@ -14,6 +14,7 @@ x-build: &build
 services:
   redpanda:
     image: docker.redpanda.com/redpandadata/redpanda:v26.3.1
+    restart: unless-stopped
     command:
       - redpanda
       - start
@@ -35,6 +36,7 @@ services:
 
   timescaledb:
     image: timescale/timescaledb:2.32.2-pg17
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-watchtower}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-watchtower}
