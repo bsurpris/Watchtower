@@ -80,10 +80,12 @@ func (r *Runner) once(ctx context.Context, c Collector) {
 	if err != nil && r.rl.Allow("collect/"+c.Name()) {
 		r.Logger.Warn("collector failed", "collector", c.Name(), "error", err.Error())
 	}
+	// Keep going when Emit refuses an item (shutdown): each refused item is
+	// counted by Emit, and stopping at the first would leave the rest of this
+	// collection neither delivered nor counted. Once ctx is done each refusal is
+	// immediate, so this costs nothing.
 	for _, it := range items {
-		if !r.Emitter.Emit(ctx, c.Name(), it) {
-			return // shutting down; Emit counted what it could not take
-		}
+		r.Emitter.Emit(ctx, c.Name(), it)
 	}
 }
 

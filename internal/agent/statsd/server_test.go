@@ -237,3 +237,29 @@ func TestListenFailsLoudlyOnABadAddress(t *testing.T) {
 		t.Error("expected an error for an invalid address")
 	}
 }
+
+// A flush that runs after ctx has ended must still account for every item: the
+// aggregator has already handed them over, so an item neither emitted nor
+// counted would be lost silently.
+func TestFlushAfterCancelCountsEveryItemItCannotEmit(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := metrics.New(reg)
+	full := make(chan item.Item) // nobody reads, and it has no room
+	srv := New(Config{
+		FlushInterval: time.Hour, Labels: map[string]string{"host": "h1"},
+		Emitter: item.NewEmitter(full, m), Metrics: m, Clock: clock.NewFake(t0),
+	})
+	srv.ingest("a:1|c\nb:2|g\nc:3|g\n")
+	if srv.Series() != 3 {
+		t.Fatalf("series = %d, want 3", srv.Series())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	srv.flush(ctx)
+
+	got := testutil.Sum(reg, "agent_dropped_items_total", map[string]string{"kind": "sample", "reason": "shutdown"})
+	if got != 3 {
+		t.Errorf("shutdown drops = %v, want 3: the rest of a flush must not vanish after the first refused item", got)
+	}
+}

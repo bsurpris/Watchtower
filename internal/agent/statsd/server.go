@@ -93,6 +93,14 @@ func (s *Server) Addr() net.Addr {
 	return s.conn.LocalAddr()
 }
 
+// Close releases the UDP socket of a server whose Run was never started. It is
+// harmless after Run, which closes the socket itself.
+func (s *Server) Close() {
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
+}
+
 // Series is how many series are waiting for the next flush (for tests).
 func (s *Server) Series() int { return s.agg.Series() }
 
@@ -135,10 +143,10 @@ loop:
 }
 
 func (s *Server) flush(ctx context.Context) {
+	// Emit counts every item it refuses (ctx ended), so keep going rather than
+	// abandon the rest of this flush, which has already left the aggregator.
 	for _, it := range s.agg.Flush(s.cfg.Clock.Now()) {
-		if !s.cfg.Emitter.Emit(ctx, source, it) {
-			return // Emit counted this one; ctx ended, so the rest cannot go out either
-		}
+		s.cfg.Emitter.Emit(ctx, source, it)
 	}
 }
 

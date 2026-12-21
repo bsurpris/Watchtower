@@ -23,7 +23,7 @@
 - `queue.Queue`: `Push` (never blocks, drops oldest), `Pop(ctx)`, `Close`, `Drain`.
   A disk spill (M6) slots in behind this.
 - `sink.Sink`: `Produce(ctx, tenant, req) error`, nil only once durably accepted.
-- `collect.Collector`: `Collect(ctx) ([]item.Point, error)`.
+- `collect.Collector`: `Collect(ctx) ([]item.Item, error)`. A partial result may come with an error.
 - `clock.Clock`: `Now`, `After`, `NewTicker`; `clock.Fake` for tests.
 - `sender.Classify(err) Decision`: the one table-driven retry decision.
 
@@ -52,3 +52,26 @@ tests, loadgen, demo, README, M6 spill only if everything else is done.
    needs a small `max_items_per_request` as well as a small burst.
 7. `tenants.yaml` is a map from key SHA-256 to `{id, samples_per_sec, burst}`.
 8. The spec gives no ingest gRPC port or the `--disk-exclude-fstypes` flag; both are added.
+9. Extra agent flags beyond the spec's list: `--disk-exclude-fstypes`, `--statsd-max-series`,
+   `--send-workers` (the spec asks for it to be configurable), `--log-max-line-bytes`,
+   `--log-poll` and `--log-level`. Extra ingest flags are listed in the README.
+10. Log tailing starts at the end of an existing file and at the start of one that appears
+    later. Offsets are not persisted, as the spec already says. Lines are cut at 64 KiB
+    (ingest's limit) and labelled `truncated="true"`, never dropped.
+11. A second signal exits with status 1, since the spec only says "immediately".
+12. Every item an input hands over is either accepted or counted as a `shutdown` drop. An
+    input that is refused one item keeps going, so the rest of a collection or a StatsD
+    flush is counted too, instead of vanishing after the first refusal.
+13. The throttling integration test sends the fast tenant at 50,000 samples/s, half its
+    limit, rather than literally flat out. A tenant that exceeds its own limit is throttled
+    by definition, and on a fast machine a closed loop would. The slow tenant is unpaced.
+14. `--spill-dir` is rejected as "not available" until M6 exists, rather than accepted and
+    ignored, so nobody believes data is being spilled.
+15. gopsutil pulls in a few indirect modules (`go-ole`, `wmi`, `purego`, `plan9stats` and
+    others). They come only through the allowed dependency and are not imported directly.
+16. In compose the agent listens on all interfaces inside its container so published ports
+    work; on the host they are bound to 127.0.0.1. `make demo` uses ports 19100 to 19135 so
+    it can run beside `make up`.
+17. The agent's gRPC client sends keepalive pings every 30 s (ingest's minimum is 20 s), and
+    its reconnect backoff follows `--backoff-base` and `--backoff-cap`. With gRPC's own
+    defaults a restarted ingest could go unnoticed for up to two minutes.

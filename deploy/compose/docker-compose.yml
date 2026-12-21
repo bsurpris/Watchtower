@@ -52,10 +52,24 @@ services:
       timeout: 5s
       retries: 20
 
+  # One agent, shipping to the "acme" demo tenant. The key is the public demo key
+  # from configs/tenants.yaml. Inside the container the agent listens on all
+  # interfaces so the published ports work; they are bound to 127.0.0.1 on the host.
   agent:
     <<: *service
     build: { <<: *build, args: { SERVICE: agent } }
-    ports: ["127.0.0.1:8081:8081"]
+    command:
+      - --ingest-addr=ingest:9100
+      - --tenant-id=acme
+      - --static-labels=env=compose
+      - --http-addr=0.0.0.0:9101
+      - --statsd-udp-addr=0.0.0.0:8125
+    environment:
+      AGENT_API_KEY: acme-demo-key
+    ports:
+      - "127.0.0.1:9101:9101" # /metrics, /healthz, POST /v1/statsd
+      - "127.0.0.1:8125:8125/udp" # StatsD
+    depends_on: [ingest]
 
   ingest:
     <<: *service
@@ -101,10 +115,12 @@ services:
     ports: ["127.0.0.1:8086:8086"]
 
   # Not started by default: docker compose --profile load up
+  # Sends StatsD packets to the agent above.
   loadgen:
     <<: *service
     build: { <<: *build, args: { SERVICE: loadgen } }
-    ports: ["127.0.0.1:8087:8087"]
+    command: ["--mode=statsd", "--statsd-addr=agent:8125", "--rate=2000"]
+    depends_on: [agent]
     profiles: [load]
 
 volumes:

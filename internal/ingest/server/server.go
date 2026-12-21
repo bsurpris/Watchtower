@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -55,7 +56,7 @@ type Options struct {
 
 	Clock    clock.Clock
 	Logger   *slog.Logger
-	Registry *prometheus.Registry // default: a new one
+	Registry *prometheus.Registry // default: a new one with Go runtime and process metrics
 }
 
 func (o *Options) setDefaults() {
@@ -90,7 +91,10 @@ func (o *Options) setDefaults() {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
 	if o.Registry == nil {
+		// The default also carries the Go runtime and process metrics. A registry a
+		// caller passes in is left as it is.
 		o.Registry = prometheus.NewRegistry()
+		o.Registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	}
 }
 

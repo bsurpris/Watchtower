@@ -447,7 +447,9 @@ func TestRunnerStopsOnCancelAndCountsItemsItCouldNotEmit(t *testing.T) {
 	testutil.Eventually(t, 5*time.Second, func() bool { return c.count() == 1 }, "collection started")
 	stop() // must not hang on the blocked Emit
 
-	if testutil.Sum(rr.reg, "agent_dropped_items_total", map[string]string{"kind": "sample", "reason": "shutdown"}) != 1 {
-		t.Error("the item being emitted at shutdown should be counted as dropped")
+	// All three items of the collection must be accounted for, not just the one
+	// that was blocked: the other two must not vanish uncounted.
+	if got := testutil.Sum(rr.reg, "agent_dropped_items_total", map[string]string{"kind": "sample", "reason": "shutdown"}); got != 3 {
+		t.Errorf("shutdown drops = %v, want 3: every item the collector returned is either emitted or counted", got)
 	}
 }

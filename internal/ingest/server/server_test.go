@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -524,9 +525,11 @@ func listServices(ctx context.Context, conn *grpc.ClientConn) error {
 	}
 	if err := stream.Send(&reflectionpb.ServerReflectionRequest{
 		MessageRequest: &reflectionpb.ServerReflectionRequest_ListServices{},
-	}); err != nil {
+	}); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	// If the server has already ended the stream, Send reports a bare io.EOF and
+	// the real status, such as Unimplemented, only comes out of Recv.
 	_, err = stream.Recv()
 	return err
 }
