@@ -70,13 +70,19 @@ services:
     ports: ["127.0.0.1:8083:8083"]
     environment:
       KAFKA_BROKERS: redpanda:9092
+      STORAGED_ADDR: storaged:9084
     depends_on:
       redpanda: { condition: service_healthy }
+      storaged: { condition: service_started }
 
   storaged:
     <<: *service
     build: { <<: *build, args: { SERVICE: storaged } }
-    ports: ["127.0.0.1:8084:8084"]
+    # 8084 is health and metrics; 9084 is the gRPC API used by workers.
+    ports: ["127.0.0.1:8084:8084", "127.0.0.1:9084:9084"]
+    environment:
+      # All interfaces inside the container, so other containers can connect.
+      GRPC_ADDR: ":9084"
     volumes:
       - storaged-data:/var/lib/watchtower
 

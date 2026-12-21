@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package storage.v1;
+
+import "metrics/v1/metrics.proto";
+
+option go_package = "watchtower/proto/storage/v1;storagev1";
+
+// StorageService is how workers hand data to storaged.
+service StorageService {
+  // Write stores a batch. Workers deliver at least once, so the same batch can
+  // arrive more than once and storing it twice must be safe.
+  rpc Write(WriteRequest) returns (WriteResponse);
+}
+
+message WriteRequest {
+  metrics.v1.MetricBatch batch = 1;
+}
+
+message WriteResponse {}
