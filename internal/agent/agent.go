@@ -79,7 +79,8 @@ type Agent struct {
 	labels  map[string]string // host plus static labels, shared by every input
 
 	conn     *grpc.ClientConn
-	queue    *queue.Memory
+	queue    pipelineQueue
+	spill    *queue.Spill // nil unless --spill-dir is set
 	in       chan item.Item
 	emitter  *item.Emitter
 	batcher  *batcher.Batcher
@@ -91,7 +92,15 @@ type Agent struct {
 	httpLis  net.Listener
 	stopping atomic.Bool
 
-	leftBatches, leftSamples, leftLogs atomic.Int64
+	leftBatches, leftSamples, leftLogs, spilledLeft atomic.Int64
+}
+
+// pipelineQueue is what the agent needs of its queue: the Queue contract plus a
+// length for tests and metrics. Memory and Spilled (memory with a disk behind it)
+// both satisfy it.
+type pipelineQueue interface {
+	queue.Queue
+	Len() int
 }
 
 // New builds an agent and binds its sockets, so a bad address or key fails here
@@ -133,7 +142,14 @@ func New(cfg Config, opts Options) (*Agent, error) {
 
 	a.in = make(chan item.Item, inputBuffer)
 	a.emitter = item.NewEmitter(a.in, a.metrics)
-	a.queue = queue.NewMemory(cfg.QueueMaxBatches, cfg.QueueMaxBytes, a.metrics)
+	mem := queue.NewMemory(cfg.QueueMaxBatches, cfg.QueueMaxBytes, a.metrics)
+	a.queue = mem
+	if cfg.SpillDir != "" {
+		if a.spill, err = queue.OpenSpill(cfg.SpillDir, cfg.SpillMaxBytes, a.metrics, a.log); err != nil {
+			return nil, err
+		}
+		a.queue = queue.NewSpilled(mem, a.spill)
+	}
 
 	a.batcher = batcher.New(batcher.Config{
 		TenantID:      cfg.TenantID,
@@ -144,10 +160,6 @@ func New(cfg Config, opts Options) (*Agent, error) {
 		Clock:         a.clock,
 		NewID:         opts.NewID,
 	}, a.in)
-
-	if cfg.SpillDir != "" {
-		return nil, errors.New("--spill-dir is not available in this build")
-	}
 
 	// Sockets last, so a failure above leaves nothing to close.
 	a.statsd = statsd.New(statsd.Config{
@@ -316,7 +328,9 @@ func (a *Agent) closeSockets() {
 	_ = a.httpLis.Close()
 }
 
-// leftover accounts for a batch that shutdown ended before it was delivered.
+// leftover accounts for a batch that shutdown ended before it was delivered. With
+// a spill directory it is written to disk, to be sent by the next run; if that is
+// not possible, or there is no spill, it is dropped and counted as "shutdown".
 func (a *Agent) leftover(b *queue.Batch) {
 	a.leftBatches.Add(1)
 	a.leftSamples.Add(int64(b.Samples))
@@ -324,6 +338,14 @@ func (a *Agent) leftover(b *queue.Batch) {
 	if a.opts.Leftover != nil {
 		a.opts.Leftover(b)
 		return
+	}
+	if a.spill != nil {
+		err := a.spill.Store(b, queue.SpillShutdown)
+		if err == nil {
+			a.spilledLeft.Add(1)
+			return
+		}
+		a.log.Error("could not spill an unsent batch, dropping it", "error", err, "samples", b.Samples, "logs", b.Logs)
 	}
 	a.metrics.DropBatch("shutdown", b.Samples, b.Logs)
 }
@@ -335,7 +357,8 @@ func (a *Agent) leftover(b *queue.Batch) {
 //     partial batch;
 //  3. close the queue and let the sender drain it, until ShutdownTimeout counted
 //     from the moment ctx ended;
-//  4. count whatever is still unsent as dropped (reason "shutdown");
+//  4. write whatever is still unsent to the spill directory, if there is one, and
+//     otherwise count it as dropped (reason "shutdown");
 //  5. stop the HTTP server, last, so /metrics can be read throughout.
 //
 // It returns nil after a clean stop, or the error that made it stop early.
@@ -425,7 +448,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.log.Log(ctx, level, "agent stopped",
 		"unsent_batches", a.leftBatches.Load(), "unsent_samples", a.leftSamples.Load(), "unsent_logs", a.leftLogs.Load(),
-		"took", a.clock.Now().Sub(began).String())
+		"spilled_batches", a.spilledLeft.Load(), "took", a.clock.Now().Sub(began).String())
 
 	httpCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()

@@ -55,6 +55,7 @@ type Config struct {
 	QueueMaxBatches int
 	QueueMaxBytes   int64
 	SpillDir        string
+	SpillMaxBytes   int64 // size cap of the spill directory
 
 	ShutdownTimeout time.Duration
 
@@ -85,6 +86,7 @@ func Defaults() Config {
 		BackoffCap:          30 * time.Second,
 		QueueMaxBatches:     256,
 		QueueMaxBytes:       64 << 20,
+		SpillMaxBytes:       1 << 30,
 		ShutdownTimeout:     10 * time.Second,
 		Insecure:            true,
 		LogLevel:            "info",
@@ -169,7 +171,8 @@ func ParseFlags(args []string, getenv func(string) string, errOut io.Writer) (Co
 	fs.DurationVar(&cfg.BackoffCap, "backoff-cap", cfg.BackoffCap, "longest retry delay")
 	fs.IntVar(&cfg.QueueMaxBatches, "queue-max-batches", cfg.QueueMaxBatches, "batches the queue holds before dropping the oldest")
 	fs.Int64Var(&cfg.QueueMaxBytes, "queue-max-bytes", cfg.QueueMaxBytes, "bytes the queue holds before dropping the oldest")
-	fs.StringVar(&cfg.SpillDir, "spill-dir", "", "directory for overflow batches on disk; empty disables spill")
+	fs.StringVar(&cfg.SpillDir, "spill-dir", "", "directory where batches go instead of being dropped when the queue overflows or they are unsent at shutdown, and are replayed from; empty disables spill")
+	fs.Int64Var(&cfg.SpillMaxBytes, "spill-max-bytes", cfg.SpillMaxBytes, "size cap of the spill directory; the oldest batches are dropped to stay under it")
 	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "how long to keep sending after a stop signal")
 	fs.StringVar(&cfg.TLSCA, "tls-ca", "", "CA bundle to verify ingest with; enables TLS (ingest has no TLS in Phase 1, this is a hook)")
 	fs.BoolVar(&cfg.Insecure, "insecure", cfg.Insecure, "use plaintext gRPC; set false for TLS with the system roots")
@@ -273,6 +276,9 @@ func (c Config) Validate() error {
 	}
 	if c.BackoffBase > c.BackoffCap {
 		return fmt.Errorf("--backoff-base (%v) must not exceed --backoff-cap (%v)", c.BackoffBase, c.BackoffCap)
+	}
+	if c.SpillDir != "" && c.SpillMaxBytes <= 0 {
+		return errors.New("--spill-max-bytes must be positive")
 	}
 	if int64(c.BatchMaxBytes) > c.QueueMaxBytes {
 		return fmt.Errorf("--batch-max-bytes (%d) exceeds --queue-max-bytes (%d), so no batch would ever fit in the queue", c.BatchMaxBytes, c.QueueMaxBytes)

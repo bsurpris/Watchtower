@@ -65,8 +65,8 @@ tests, loadgen, demo, README, M6 spill only if everything else is done.
 13. The throttling integration test sends the fast tenant at 50,000 samples/s, half its
     limit, rather than literally flat out. A tenant that exceeds its own limit is throttled
     by definition, and on a fast machine a closed loop would. The slow tenant is unpaced.
-14. `--spill-dir` is rejected as "not available" until M6 exists, rather than accepted and
-    ignored, so nobody believes data is being spilled.
+14. `--spill-dir` was rejected as "not available" between M5 and M6, rather than accepted
+    and ignored, so nobody would believe data was being spilled. M6 replaces that.
 15. gopsutil pulls in a few indirect modules (`go-ole`, `wmi`, `purego`, `plan9stats` and
     others). They come only through the allowed dependency and are not imported directly.
 16. In compose the agent listens on all interfaces inside its container so published ports
@@ -75,3 +75,10 @@ tests, loadgen, demo, README, M6 spill only if everything else is done.
 17. The agent's gRPC client sends keepalive pings every 30 s (ingest's minimum is 20 s), and
     its reconnect backoff follows `--backoff-base` and `--backoff-cap`. With gRPC's own
     defaults a restarted ingest could go unnoticed for up to two minutes.
+18. M6, the disk spill, is a second tier behind `queue.Queue` (`queue.Spilled`), so nothing
+    else in the agent changed except where it is built. Decisions: one file per batch with a
+    header that carries the item counts, so even a rotted batch is counted item for item; the
+    oldest file is deleted to stay under `--spill-max-bytes` (added flag); replay is oldest
+    first and only while the memory queue is empty; after Close the disk is not replayed, so a
+    big backlog cannot delay shutdown. A spilled batch is deleted when taken, not when
+    acknowledged, which matches what a crash does to a batch in flight from memory.

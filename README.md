@@ -152,7 +152,8 @@ value or repeat.
 | `--backoff-cap` | `30s` | Longest retry delay. Also the cap of the gRPC channel's own reconnect backoff |
 | `--queue-max-batches` | `256` | Queue bound, in batches. When full, the oldest batch is dropped |
 | `--queue-max-bytes` | `67108864` | Queue bound, in bytes |
-| `--spill-dir` | | Reserved for the disk spill. **Not implemented**: setting it is an error |
+| `--spill-dir` | | Directory for the disk spill, see [Disk spill](#disk-spill). Empty disables it |
+| `--spill-max-bytes` | `1073741824` | Size cap of the spill directory. To stay under it the oldest spilled batches are dropped and counted |
 | `--shutdown-timeout` | `10s` | How long to keep sending after a stop signal |
 | `--tls-ca` / `--insecure` | `--insecure=true` | A hook: `--tls-ca` or `--insecure=false` turns on TLS in the client. Ingest has no TLS in Phase 1 |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
@@ -250,8 +251,11 @@ Agent (`:9101/metrics`):
 | `agent_send_attempts_total` | `code` |
 | `agent_send_duration_seconds` | histogram |
 | `agent_retries_total` | `code` |
-| `agent_queue_batches`, `agent_queue_bytes` | gauges |
-| `agent_dropped_batches_total` | `reason`: `queue_full`, `shutdown`, `too_large`, `invalid`, `auth`, ... |
+| `agent_queue_batches`, `agent_queue_bytes` | gauges, memory queue only |
+| `agent_spill_batches`, `agent_spill_bytes` | gauges, what is on disk |
+| `agent_spilled_batches_total` | `reason`: `overflow`, `shutdown` |
+| `agent_replayed_batches_total` | |
+| `agent_dropped_batches_total` | `reason`: `queue_full`, `shutdown`, `spill_full`, `spill_corrupt`, `too_large`, `invalid`, `auth`, ... |
 | `agent_dropped_items_total` | `kind`, `reason` |
 | `agent_rejected_items_total` | `kind` |
 | `agent_statsd_parse_errors_total` | |
@@ -266,6 +270,31 @@ Ingest (`:9102/metrics`): `ingest_requests_total{tenant,code}`, `ingest_request_
 `ingest_produce_duration_seconds`, `ingest_produce_errors_total`. Both binaries also export
 the Go runtime and process metrics. Ingest serves the standard gRPC health service; the
 agent serves `/healthz` (503 while shutting down).
+
+## Disk spill
+
+With `--spill-dir`, the queue has a disk behind it, so an outage longer than the memory
+queue does not mean losing data:
+
+* **Overflow.** When the memory queue is full, the batch it would drop goes to disk
+  instead (`agent_spilled_batches_total{reason="overflow"}`).
+* **Shutdown.** Batches still unsent when `--shutdown-timeout` runs out, including the one
+  that was in flight, are written to disk instead of being counted as `shutdown` drops.
+* **Replay.** The sender takes batches from memory first, then the oldest from disk. That
+  covers both "on startup" and "whenever the memory queue drains". After a shutdown signal
+  the disk is not replayed, so a big backlog cannot hold up the exit.
+* **Format.** One file per batch, `<unix nanos>-<seq>.batch`: a 24-byte header (magic, the
+  sample and log counts, the payload length and two CRC-32C checksums) followed by the
+  `WriteRequest` as protobuf. Files are written under a `.tmp` name, synced, and renamed,
+  with mode 0600 in a 0700 directory. The `batch_id` is preserved, so ingest's dedup still
+  applies to a replayed batch.
+* **Size cap.** `--spill-max-bytes` bounds the directory. To stay under it the oldest files
+  are deleted and counted (`reason="spill_full"`), the same policy as the memory queue. A
+  file that fails its checks is counted as `spill_corrupt`, with its item counts when its
+  header is intact.
+
+Writing a batch to disk happens on the batcher's goroutine (a few milliseconds with the
+sync), so an overflow briefly slows collection down instead of dropping data.
 
 ## Delivery semantics
 
@@ -285,10 +314,15 @@ one outcome:
   rejected it as invalid, also `agent_rejected_items_total`), or
 * dropped, counted in `agent_dropped_items_total{reason}`:
   * `queue_full`: the queue hit `--queue-max-batches` or `--queue-max-bytes`. The *oldest*
-    batch goes first, because for monitoring data fresh matters more than old.
+    batch goes first, because for monitoring data fresh matters more than old. (With a
+    spill directory it goes to disk instead, and is not dropped.)
   * `shutdown`: still unsent when `--shutdown-timeout` ran out, or an input was holding it
-    as the agent stopped.
+    as the agent stopped. (With a spill directory, batches go to disk instead.)
+  * `spill_full`, `spill_corrupt`: see [Disk spill](#disk-spill).
   * `too_large`, `invalid`, `auth`, or a gRPC code: ingest refused the batch for good.
+
+Items waiting on disk are neither delivered nor dropped yet: they are counted when they
+are replayed and sent, which may be by the next run of the agent.
 
 The integration tests check this exactly: *delivered + dropped == produced*, from the
 agent's metrics and the sink's own count of distinct batches. At any moment a few items
@@ -303,7 +337,7 @@ equation holds once the agent is idle or stopped.
 | StatsD lines that do not parse | Yes, `agent_statsd_parse_errors_total` |
 | New StatsD series over `--statsd-max-series` | Yes, `agent_statsd_dropped_total{reason="cardinality"}` |
 | Log lines written while the agent is down, or in a file that is rotated away before the agent reads it | No. The tailer starts at the end of an existing file and offsets are not saved |
-| Everything in memory when the process is killed (SIGKILL, crash, OOM, or a second signal) | No. There is no disk spill yet |
+| Everything in memory when the process is killed (SIGKILL, crash, OOM, or a second signal). Also a batch that was being sent when that happened, even if it was read back from the spill | No. The spill only takes what the agent hands over while it can still run |
 | A batch ingest accepted but whose answer was lost, if the agent stops before the retry | Counted as dropped (`shutdown`) although the sink has it. The sink holds *at least* what the agent counts as delivered |
 | Items ingest rejects as invalid | Yes, `agent_rejected_items_total` and `ingest_rejected_items_total` |
 
@@ -316,8 +350,11 @@ produce, and the rest are cut off after `--shutdown-timeout`.
 
 ## Limitations
 
-* **No disk spill.** Milestone M6 is not done: `--spill-dir` is an error. The queue is
-  behind an interface (`queue.Queue`) so a spill can be added without touching the rest.
+* **The spill is not a write-ahead log.** Batches reach the disk only when memory overflows
+  or at a graceful shutdown. A crash still loses what was in memory. A spilled batch is
+  deleted from disk when it is taken to be sent, not when it is acknowledged.
+* **Spilled data is replayed out of order** (memory first, then the oldest on disk), and
+  only once memory is empty, so under constant overload the backlog on disk waits.
 * **Log offsets are not persisted.** A restarted agent reads each file from its current
   end. Lines written in between are not collected.
 * **The tailer buffers a whole line in memory** before it can be cut (a property of
@@ -368,10 +405,12 @@ loopback port with real agents against it:
 2. ingest killed mid-stream and restarted on the same address: retries back off with
    growing gaps, and everything produced during the outage is delivered
 3. an outage longer than the queue: drops are counted, and delivered + dropped == produced
+   (and with `--spill-dir`: nothing is dropped, the overflow is replayed)
 4. sink down and up: the agent never sees OK for a batch the sink does not hold
 5. throttling isolation between two tenants
 6. duplicate `batch_id`
-7. shutdown flush, and what is left at the shutdown deadline
+7. shutdown flush, and what is left at the shutdown deadline (which a spill directory keeps
+   for the next run, and the next run delivers)
 8. gzip and zstd end to end, measured on the wire
 
 Tests use `Eventually` rather than sleeps, injected clocks and random sources, and `goleak`.

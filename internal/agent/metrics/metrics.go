@@ -21,6 +21,12 @@ type Metrics struct {
 	StatsdDropped     *prometheus.CounterVec // reason
 	LogLinesRead      *prometheus.CounterVec // source
 	LogLinesTruncated *prometheus.CounterVec // source
+
+	// Disk spill (only moves when --spill-dir is set).
+	SpillBatches    prometheus.Gauge
+	SpillBytes      prometheus.Gauge
+	SpilledBatches  *prometheus.CounterVec // reason: overflow, shutdown
+	ReplayedBatches prometheus.Counter
 }
 
 // Item kinds, as used in the kind label.
@@ -78,10 +84,23 @@ func New(reg prometheus.Registerer) *Metrics {
 		LogLinesTruncated: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "agent_log_lines_truncated_total", Help: "Log lines cut to the maximum line length.",
 		}, []string{"source"}),
+		SpillBatches: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "agent_spill_batches", Help: "Batches waiting on disk in the spill directory.",
+		}),
+		SpillBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "agent_spill_bytes", Help: "Size of the batches waiting on disk.",
+		}),
+		SpilledBatches: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "agent_spilled_batches_total", Help: "Batches written to disk instead of being dropped, by reason.",
+		}, []string{"reason"}),
+		ReplayedBatches: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "agent_replayed_batches_total", Help: "Batches read back from disk to be sent.",
+		}),
 	}
 	reg.MustRegister(m.ItemsCollected, m.BatchesSent, m.SentItems, m.SendAttempts, m.SendDuration,
 		m.Retries, m.QueueBatches, m.QueueBytes, m.DroppedBatches, m.DroppedItems, m.RejectedItems,
-		m.StatsdParseErrors, m.StatsdDropped, m.LogLinesRead, m.LogLinesTruncated)
+		m.StatsdParseErrors, m.StatsdDropped, m.LogLinesRead, m.LogLinesTruncated,
+		m.SpillBatches, m.SpillBytes, m.SpilledBatches, m.ReplayedBatches)
 	return m
 }
 

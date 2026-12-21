@@ -58,6 +58,7 @@ type Memory struct {
 	m          *metrics.Metrics
 
 	mu       sync.Mutex
+	evict    func(*Batch) bool
 	batches  []*Batch // oldest first
 	bytes    int64
 	closed   bool
@@ -80,29 +81,76 @@ func NewMemory(maxBatches int, maxBytes int64, m *metrics.Metrics) *Memory {
 
 func (q *Memory) Push(b *Batch) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	if q.closed {
+		q.mu.Unlock()
 		q.m.DropBatch("shutdown", b.Samples, b.Logs)
 		return
 	}
 	if q.maxBatches < 1 || int64(b.Size) > q.maxBytes {
 		// It can never fit, even alone. Drop the new batch rather than empty the
 		// queue for something that still would not fit.
+		q.mu.Unlock()
 		q.m.DropBatch("queue_full", b.Samples, b.Logs)
 		return
 	}
+	var evicted []*Batch
 	for len(q.batches) > 0 && (len(q.batches)+1 > q.maxBatches || q.bytes+int64(b.Size) > q.maxBytes) {
 		old := q.batches[0]
 		q.batches[0] = nil
 		q.batches = q.batches[1:]
 		q.bytes -= int64(old.Size)
-		q.m.DropBatch("queue_full", old.Samples, old.Logs)
+		evicted = append(evicted, old)
 	}
 	q.batches = append(q.batches, b)
 	q.bytes += int64(b.Size)
 	q.updateGauges()
 	q.signal()
+	evict := q.evict
+	q.mu.Unlock()
+
+	// What happens to an evicted batch is decided outside the lock, because a
+	// spill writes to disk and must not stall the sender's Pop meanwhile.
+	for _, old := range evicted {
+		if evict != nil && evict(old) {
+			continue // somebody else (the disk spill) now owns it
+		}
+		q.m.DropBatch("queue_full", old.Samples, old.Logs)
+	}
+}
+
+// OnEvict sets what happens to the oldest batch when a Push makes room by
+// evicting it. f returns true if it took the batch over (a spill wrote it to
+// disk); on false the batch is dropped and counted as queue_full, which is the
+// default. Call it before the queue is used.
+func (q *Memory) OnEvict(f func(*Batch) bool) {
+	q.mu.Lock()
+	q.evict = f
+	q.mu.Unlock()
+}
+
+// TryPop returns the oldest batch without waiting, if there is one.
+func (q *Memory) TryPop() (*Batch, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.batches) == 0 {
+		return nil, false
+	}
+	b := q.batches[0]
+	q.batches[0] = nil
+	q.batches = q.batches[1:]
+	q.bytes -= int64(b.Size)
+	q.updateGauges()
+	if len(q.batches) > 0 {
+		q.signal() // let another waiting sender take the next one
+	}
+	return b, true
+}
+
+// Closed reports whether Close has been called.
+func (q *Memory) Closed() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.closed
 }
 
 func (q *Memory) Pop(ctx context.Context) (*Batch, error) {
