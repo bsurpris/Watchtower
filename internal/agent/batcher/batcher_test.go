@@ -143,15 +143,26 @@ func TestSealsOnTickerButNeverEmpty(t *testing.T) {
 	r.start()
 	testutil.Eventually(t, 5*time.Second, func() bool { return r.fake.Waiters() == 1 }, "batcher should be waiting on its ticker")
 
-	r.fake.Advance(3 * time.Second) // three ticks with nothing to seal
+	r.fake.Advance(3 * time.Second) // idle ticks: there is nothing to seal
 	r.in <- sample("m", 1)
 	r.in <- sample("m", 2)
 	r.fake.Advance(time.Second)
 
+	// MaxItems is far away and the input is still open, so only a tick can have
+	// sealed this. (A stale tick may land between the two items, which is why the
+	// split is not asserted: select picks among ready cases at random.)
 	testutil.Eventually(t, 5*time.Second, func() bool { return r.q.Len() >= 1 }, "a tick should seal the partial batch")
 	got := r.finish(t)
-	if len(got) != 1 || itemsIn(got[0]) != 2 {
-		t.Errorf("got %d batches; want exactly one with 2 items and no empty batches from idle ticks", len(got))
+
+	total := 0
+	for i, b := range got {
+		if itemsIn(b) == 0 {
+			t.Errorf("batch %d is empty; idle ticks must not emit empty batches", i)
+		}
+		total += itemsIn(b)
+	}
+	if total != 2 {
+		t.Errorf("%d items across %d batches, want 2", total, len(got))
 	}
 }
 

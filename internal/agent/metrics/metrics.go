@@ -20,6 +20,7 @@ type Metrics struct {
 	StatsdParseErrors prometheus.Counter
 	StatsdDropped     *prometheus.CounterVec // reason
 	LogLinesRead      *prometheus.CounterVec // source
+	LogLinesTruncated *prometheus.CounterVec // source
 }
 
 // Item kinds, as used in the kind label.
@@ -74,10 +75,13 @@ func New(reg prometheus.Registerer) *Metrics {
 		LogLinesRead: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "agent_log_lines_read_total", Help: "Lines read from tailed files.",
 		}, []string{"source"}),
+		LogLinesTruncated: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "agent_log_lines_truncated_total", Help: "Log lines cut to the maximum line length.",
+		}, []string{"source"}),
 	}
 	reg.MustRegister(m.ItemsCollected, m.BatchesSent, m.SentItems, m.SendAttempts, m.SendDuration,
 		m.Retries, m.QueueBatches, m.QueueBytes, m.DroppedBatches, m.DroppedItems, m.RejectedItems,
-		m.StatsdParseErrors, m.StatsdDropped, m.LogLinesRead)
+		m.StatsdParseErrors, m.StatsdDropped, m.LogLinesRead, m.LogLinesTruncated)
 	return m
 }
 

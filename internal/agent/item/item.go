@@ -24,8 +24,9 @@ func (k Kind) String() string {
 
 // Item is one sample or one log line. Labels carries "__name__" for samples.
 //
-// The map is handed over to the pipeline: the sender that built it must not
-// change it after Emit.
+// The map is handed over to the pipeline: whoever built it must not change it
+// after Emit, and nothing downstream changes it either. That is what lets one
+// map be shared by many items, as the log tailer does for every line of a file.
 type Item struct {
 	Kind   Kind
 	Labels map[string]string

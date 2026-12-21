@@ -75,10 +75,13 @@ func labelsMatch[L labelPair](have []L, want map[string]string) bool {
 	return true
 }
 
-// LeakOptions are the goleak options every package uses. nxadm/tail keeps one
-// shared file-watcher goroutine for the life of the process.
+// LeakOptions are the goleak options every package uses. nxadm/tail starts one
+// process-wide file-watcher (its tracker loop and the fsnotify reader under it)
+// the first time any file is tailed, and never stops it. That is the library's
+// design, not a leak from our code, and these are the only two functions ignored.
 func LeakOptions() []goleak.Option {
 	return []goleak.Option{
-		goleak.IgnoreTopFunction("github.com/nxadm/tail/watch.(*InotifyTracker).run"),
+		goleak.IgnoreAnyFunction("github.com/nxadm/tail/watch.(*InotifyTracker).run"),
+		goleak.IgnoreAnyFunction("github.com/fsnotify/fsnotify.(*Watcher).readEvents"),
 	}
 }
