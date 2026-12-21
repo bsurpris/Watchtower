@@ -1,8 +1,39 @@
-// Command agent collects metrics from a host and sends them to ingest.
+// Command agent collects telemetry on a host and ships it to ingest.
 package main
 
-import "watchtower/internal/service"
+import (
+	"context"
+	"flag"
+	"log"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	telemetryv1 "watchtower/proto/telemetry/v1"
+)
 
 func main() {
-	service.Main("agent", ":8081", nil)
+	addr := flag.String("ingest-addr", "localhost:9100", "ingest gRPC address")
+	flag.Parse()
+
+	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := telemetryv1.NewIngestClient(conn).Write(ctx, &telemetryv1.WriteRequest{
+		BatchId: "hard-coded-batch",
+		Series: []*telemetryv1.Series{{
+			Labels:  map[string]string{"__name__": "agent_up"},
+			Samples: []*telemetryv1.Sample{{TsMs: time.Now().UnixMilli(), Value: 1}},
+		}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("sent one batch: accepted %d samples", resp.GetAcceptedSamples())
 }

@@ -4,6 +4,11 @@ modules:
 lint:
   use:
     - STANDARD
+  ignore_only:
+    # The telemetry service is named Ingest, so its wire name is
+    # /telemetry.v1.Ingest/Write.
+    SERVICE_SUFFIX:
+      - proto/telemetry/v1/ingest.proto
 breaking:
   use:
     - FILE

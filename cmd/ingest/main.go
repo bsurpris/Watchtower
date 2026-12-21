@@ -1,24 +1,28 @@
-// Command ingest accepts metric batches and produces them to Kafka.
+// Command ingest accepts telemetry batches over gRPC and hands them to a sink.
 package main
 
 import (
-	"context"
+	"flag"
+	"log"
+	"net"
 
-	"watchtower/internal/kafka"
-	"watchtower/internal/service"
+	"google.golang.org/grpc"
+
+	"watchtower/internal/ingest/server"
+	"watchtower/internal/ingest/sink"
+	telemetryv1 "watchtower/proto/telemetry/v1"
 )
 
 func main() {
-	service.Main("ingest", ":8082", run)
-}
+	addr := flag.String("grpc-addr", ":9100", "gRPC listen address")
+	flag.Parse()
 
-func run(ctx context.Context, env service.Env) error {
-	client, err := kafka.Connect(ctx, env.Log, service.Getenv("KAFKA_BROKERS", "localhost:19092"))
+	lis, err := net.Listen("tcp", *addr)
 	if err != nil {
-		return err
+		log.Fatal(err)
 	}
-	defer client.Close()
-
-	<-ctx.Done()
-	return nil
+	srv := grpc.NewServer()
+	telemetryv1.RegisterIngestServer(srv, server.NewService(sink.NewMemory(sink.MemoryOptions{})))
+	log.Printf("ingest listening on %s", lis.Addr())
+	log.Fatal(srv.Serve(lis))
 }

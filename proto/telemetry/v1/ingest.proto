@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package telemetry.v1;
+
+option go_package = "watchtower/proto/telemetry/v1;telemetryv1";
+
+message Sample {
+  int64 ts_ms = 1;
+  double value = 2;
+}
+
+message Series {
+  map<string, string> labels = 1; // must include "__name__" (Prometheus convention)
+  repeated Sample samples = 2;
+}
+
+message LogLine {
+  int64 ts_ms = 1;
+  map<string, string> labels = 2; // e.g. source=/var/log/app.log, host=web-1
+  string line = 3;
+}
+
+message WriteRequest {
+  string tenant_id = 1; // advisory only; the tenant comes from the API key
+  string batch_id = 2; // agent-generated UUID, stable across retries
+  repeated Series series = 3;
+  repeated LogLine logs = 4;
+}
+
+message WriteResponse {
+  int64 accepted_samples = 1;
+  int64 accepted_logs = 2;
+  int64 rejected_samples = 3; // dropped by per-item validation
+  int64 rejected_logs = 4;
+  bool duplicate = 5; // batch_id seen recently; nothing was produced
+}
+
+service Ingest {
+  rpc Write(WriteRequest) returns (WriteResponse);
+}
