@@ -1,0 +1,21 @@
+# Tenants for local development and the demo. Each key is the SHA-256 hex of an
+# API key; plaintext keys are never stored. Make a new entry with:
+#
+#   echo -n 'my-secret-key' | go run ./cmd/ingest hash-key
+#
+# samples_per_sec is the sustained rate, in items (samples plus log lines).
+# burst is the bucket size, and must be at least ingest's
+# --max-items-per-request (10000 by default), or ingest refuses to start.
+#
+# The demo keys below are public and for local use only:
+#   acme-demo-key  tiny-demo-key
+tenants:
+  8676d15d94dabdd1283e6c407e2bb08a7b5c13b4e3667d4795c17172e080a3d4:
+    id: acme
+    samples_per_sec: 100000
+    burst: 200000
+  # A deliberately low limit, to show throttling in the demo.
+  da46dd676368bede6f79f913f78b8a362b341a0129e103093a991beae6004b64:
+    id: tiny
+    samples_per_sec: 500
+    burst: 10000

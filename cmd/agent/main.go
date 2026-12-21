@@ -5,10 +5,12 @@ import (
 	"context"
 	"flag"
 	"log"
+	"os"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 
 	telemetryv1 "watchtower/proto/telemetry/v1"
 )
@@ -25,6 +27,7 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+os.Getenv("AGENT_API_KEY"))
 	resp, err := telemetryv1.NewIngestClient(conn).Write(ctx, &telemetryv1.WriteRequest{
 		BatchId: "hard-coded-batch",
 		Series: []*telemetryv1.Series{{

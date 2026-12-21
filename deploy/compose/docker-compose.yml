@@ -60,11 +60,13 @@ services:
   ingest:
     <<: *service
     build: { <<: *build, args: { SERVICE: ingest } }
-    ports: ["127.0.0.1:8082:8082"]
-    environment:
-      KAFKA_BROKERS: redpanda:9092
-    depends_on:
-      redpanda: { condition: service_healthy }
+    # Phase 1 keeps batches in memory, so ingest does not need Redpanda yet.
+    command: ["--dev", "--tenants=/etc/watchtower/tenants.yaml"]
+    ports:
+      - "127.0.0.1:9100:9100" # gRPC
+      - "127.0.0.1:9102:9102" # /metrics and, with --dev, /debug/sink
+    volumes:
+      - ../../configs/tenants.yaml:/etc/watchtower/tenants.yaml:ro
 
   worker:
     <<: *service
