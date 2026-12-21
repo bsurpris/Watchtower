@@ -3,6 +3,7 @@ module watchtower
 go 1.26.0
 
 require (
+	github.com/google/uuid v1.6.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/klauspost/compress v1.20.5
 	github.com/prometheus/client_golang v1.25.0
