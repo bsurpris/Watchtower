@@ -12,12 +12,16 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"watchtower/internal/ingest/auth"
 	"watchtower/internal/ingest/server"
 	"watchtower/internal/ingest/sink"
 	"watchtower/internal/ingest/validate"
 	"watchtower/internal/testutil"
+	telemetryv1 "watchtower/proto/telemetry/v1"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m, testutil.LeakOptions()...) }
@@ -167,5 +171,38 @@ func TestStatsdModeSendsLinesAtTheRateInPackets(t *testing.T) {
 	}
 	if len(kinds) != 3 {
 		t.Errorf("want counters, gauges and timers, got %v", kinds)
+	}
+}
+
+// failingClient answers every Write with err.
+type failingClient struct {
+	telemetryv1.IngestClient
+	err error
+}
+
+func (c failingClient) Write(context.Context, *telemetryv1.WriteRequest, ...grpc.CallOption) (*telemetryv1.WriteResponse, error) {
+	return nil, c.err
+}
+
+// overdue is a context whose deadline has passed but whose timer has not fired,
+// so Err is still nil. A real context is in this state for a moment at its end.
+type overdue struct{ context.Context }
+
+func (overdue) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
+
+func TestACallCutOffByTheEndOfTheRunIsNotAFailure(t *testing.T) {
+	// The parent only bounds the test if the worker wrongly keeps retrying.
+	parent, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	stats := &Stats{}
+	w := &worker{
+		client: failingClient{err: status.Error(codes.DeadlineExceeded, "context deadline exceeded")},
+		stats:  stats,
+	}
+	w.send(overdue{parent}, &telemetryv1.WriteRequest{BatchId: "last"})
+
+	if got := stats.Snapshot(); got.Failed != 0 || got.Requests != 1 {
+		t.Errorf("stats = %+v, want one request and no failure", got)
 	}
 }

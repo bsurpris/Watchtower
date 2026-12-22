@@ -176,8 +176,8 @@ func (w *worker) send(ctx context.Context, req *telemetryv1.WriteRequest) {
 			}
 			return
 		}
-		if ctx.Err() != nil {
-			return
+		if runOver(ctx) {
+			return // cut off by the end of the run, not a failure
 		}
 
 		d := sender.Classify(err)
@@ -198,6 +198,17 @@ func (w *worker) send(ctx context.Context, req *telemetryv1.WriteRequest) {
 			return
 		}
 	}
+}
+
+// runOver reports whether the run has ended. The deadline is checked as well as
+// Err because gRPC can fail a call for passing the deadline a moment before the
+// context's own timer has fired.
+func runOver(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // StatsdConfig configures RunStatsD.
