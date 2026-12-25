@@ -106,6 +106,8 @@ services:
     environment:
       # All interfaces inside the container, so other containers can connect.
       GRPC_ADDR: ":9084"
+      DATA_DIR: /var/lib/watchtower
+      RETENTION_DAYS: ${RETENTION_DAYS:-15}
     volumes:
       - storaged-data:/var/lib/watchtower
 

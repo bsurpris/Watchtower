@@ -2,10 +2,15 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +19,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"watchtower/internal/agent/collect"
@@ -22,8 +28,11 @@ import (
 	"watchtower/internal/ingest/server"
 	"watchtower/internal/ingest/sink"
 	"watchtower/internal/kafka"
-	"watchtower/internal/testutil"
+	"watchtower/internal/service"
+	"watchtower/internal/storaged"
 	"watchtower/internal/worker"
+	"watchtower/pkg/tsdb"
+	metricsv1 "watchtower/proto/metrics/v1"
 	storagev1 "watchtower/proto/storage/v1"
 )
 
@@ -68,62 +77,114 @@ func (c *stepCollector) stop() {
 	c.mu.Unlock()
 }
 
-// fakeStoraged serves the storage API with the rule the pipeline relies on. It
-// can be stopped and started again on the same address, keeping what it stored,
-// as the real one will with its write-ahead log.
-type fakeStoraged struct {
-	storagev1.UnimplementedStorageServiceServer
-	t    *testing.T
-	addr string
-	srv  *grpc.Server
-
-	mu     sync.Mutex
-	last   map[string]int64
-	values map[float64]bool
+// storagedNode is a real storaged in a process of its own, so that a test can kill
+// it. It keeps its address and data directory when it is started again.
+type storagedNode struct {
+	t         *testing.T
+	addr, dir string
+	client    storagev1.StorageServiceClient
+	cmd       *exec.Cmd
 }
 
-func (f *fakeStoraged) Write(_ context.Context, in *storagev1.WriteRequest) (*storagev1.WriteResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, s := range in.GetBatch().GetSeries() {
-		key := in.GetBatch().GetTenantId() + "/" + s.GetMetric()
-		for _, l := range s.GetLabels() {
-			key += "," + l.GetName() + "=" + l.GetValue()
+// The test binary runs storaged when it is started with these set; see TestMain.
+const (
+	storagedAddrEnv = "INTEGRATION_STORAGED_ADDR"
+	storagedDirEnv  = "INTEGRATION_STORAGED_DIR"
+)
+
+// runStoraged is the main function of that process. Its windows are a second long, so
+// that within a test some become segments and the last ones are still in the log.
+func runStoraged() {
+	service.Main("storaged", "127.0.0.1:0", func(ctx context.Context, env service.Env) error {
+		return storaged.Run(ctx, env, storaged.Config{
+			GRPCAddr: os.Getenv(storagedAddrEnv),
+			DataDir:  os.Getenv(storagedDirEnv),
+			Engine:   tsdb.Options{BlockDuration: time.Second, CloseDelay: 100 * time.Millisecond, MaintainEvery: 50 * time.Millisecond},
+		})
+	})
+}
+
+func newStoraged(t *testing.T) *storagedNode {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &storagedNode{t: t, addr: lis.Addr().String(), dir: t.TempDir()}
+	_ = lis.Close()
+	conn, err := grpc.NewClient(n.addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1, MaxDelay: 50 * time.Millisecond}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.client = storagev1.NewStorageServiceClient(conn)
+	t.Cleanup(func() {
+		n.kill()
+		_ = conn.Close()
+	})
+	return n
+}
+
+func (n *storagedNode) start() {
+	n.t.Helper()
+	n.cmd = exec.Command(os.Args[0])
+	n.cmd.Env = append(os.Environ(), storagedAddrEnv+"="+n.addr, storagedDirEnv+"="+n.dir)
+	if err := n.cmd.Start(); err != nil {
+		n.t.Fatal(err)
+	}
+}
+
+// kill ends the process with SIGKILL: it gets no chance to finish anything.
+func (n *storagedNode) kill() {
+	if n.cmd == nil {
+		return
+	}
+	_ = n.cmd.Process.Kill()
+	_ = n.cmd.Wait()
+	n.cmd = nil
+}
+
+// stored reads back every sample of the tenant, by series.
+func (n *storagedNode) stored(tenant string) map[string][]*metricsv1.Sample {
+	n.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream, err := n.client.Select(ctx, &storagev1.SelectRequest{TenantId: tenant, EndMs: math.MaxInt64}, grpc.WaitForReady(true))
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	got := map[string][]*metricsv1.Sample{}
+	for {
+		msg, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return got
 		}
-		for _, smp := range s.GetSamples() {
-			if smp.GetTimestampMs() > f.last[key] {
-				f.last[key] = smp.GetTimestampMs()
-				f.values[smp.GetValue()] = true
-			}
+		if err != nil {
+			n.t.Fatal(err)
+		}
+		for _, s := range msg.GetSeries() {
+			key := s.GetMetric() + fmt.Sprint(s.GetLabels())
+			got[key] = append(got[key], s.GetSamples()...)
 		}
 	}
-	return &storagev1.WriteResponse{}, nil
 }
 
-func (f *fakeStoraged) start() {
-	f.t.Helper()
-	addr := f.addr
-	if addr == "" {
-		addr = "127.0.0.1:0"
+func (n *storagedNode) count(tenant string) int {
+	n.t.Helper()
+	total := 0
+	for _, samples := range n.stored(tenant) {
+		total += len(samples)
 	}
-	var lis net.Listener
-	testutil.Eventually(f.t, 10*time.Second, func() bool {
-		l, err := net.Listen("tcp", addr)
-		lis = l
-		return err == nil
-	}, "bind "+addr)
-	f.addr = lis.Addr().String()
-	f.srv = grpc.NewServer()
-	storagev1.RegisterStorageServiceServer(f.srv, f)
-	go func(s *grpc.Server) { _ = s.Serve(lis) }(f.srv)
+	return total
 }
 
-func (f *fakeStoraged) stop() { f.srv.Stop() }
-
-func (f *fakeStoraged) stored() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.values)
+func (n *storagedNode) files(pattern string) int {
+	n.t.Helper()
+	found, err := filepath.Glob(filepath.Join(n.dir, "metrics", pattern))
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	return len(found)
 }
 
 // startKafkaIngest runs ingest with the Kafka sink and returns its address.
@@ -187,8 +248,8 @@ func startWorker(t *testing.T, brokers []string, storagedAddr string) (stop func
 	return stop
 }
 
-// Phase 2a: data flows agent → ingest → Kafka → worker → storaged, and nothing is
-// lost while storaged and the worker are restarted.
+// Data flows agent → ingest → Kafka → worker → storaged, and nothing is lost or
+// stored twice while storaged is killed and the worker is restarted.
 func TestPipelineThroughKafkaSurvivesRestarts(t *testing.T) {
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1),
 		kfake.SeedTopics(kafka.DefaultPartitions, kafka.MetricsTopic, kafka.LogsTopic))
@@ -198,22 +259,25 @@ func TestPipelineThroughKafkaSurvivesRestarts(t *testing.T) {
 	t.Cleanup(cluster.Close)
 	brokers := cluster.ListenAddrs()
 
-	storaged := &fakeStoraged{t: t, last: map[string]int64{}, values: map[float64]bool{}}
-	storaged.start()
-	t.Cleanup(func() { storaged.stop() })
+	storage := newStoraged(t)
+	storage.start()
 
 	ingestAddr := startKafkaIngest(t, brokers)
-	stopWorker := startWorker(t, brokers, storaged.addr)
+	stopWorker := startWorker(t, brokers, storage.addr)
 
-	col := &stepCollector{series: 20}
+	const series = 20
+	col := &stepCollector{series: series}
 	ag := startAgent(t, ingestAddr, keyAcme, newFakeCollector(0, 0), func(s *agentSetup) {
 		s.opts.Collectors = []collect.Collector{col}
 		s.cfg.BatchMaxItems = 100
 	})
-	waitFor(t, 30*time.Second, "data to reach storaged", func() bool { return storaged.stored() >= 200 })
+	waitFor(t, 30*time.Second, "data to reach a segment", func() bool {
+		return storage.files("segments/*.seg") > 0 && storage.count("acme") >= 200
+	})
 
-	// storaged goes down. Ingest and the agent carry on: Kafka holds the data.
-	storaged.stop()
+	// storaged is killed while the worker writes to it. Ingest and the agent carry on:
+	// Kafka holds the data.
+	storage.kill()
 	mark := col.produced()
 	sent := func() float64 { return readTotals(ag.a.Registry()).sent["sample"] }
 	waitFor(t, 30*time.Second, "ingest to keep accepting while storaged is down", func() bool {
@@ -222,15 +286,49 @@ func TestPipelineThroughKafkaSurvivesRestarts(t *testing.T) {
 
 	// The worker is restarted too, while it has data it could not write.
 	stopWorker()
-	storaged.start()
-	startWorker(t, brokers, storaged.addr)
+	storage.start()
+	startWorker(t, brokers, storage.addr)
+	waitFor(t, 60*time.Second, "storaged to catch up with the outage", func() bool { return storage.count("acme") >= mark+400 })
+
+	// Killed again, now under the running worker, which has to retry until it is back.
+	storage.kill()
+	storage.start()
 
 	col.stop()
 	want := col.produced()
-	waitFor(t, 60*time.Second, "every sample produced to be stored", func() bool { return storaged.stored() == want })
+	waitFor(t, 60*time.Second, "every sample produced to be stored", func() bool { return storage.count("acme") >= want })
 	tt := readTotals(ag.a.Registry())
 	if tt.dropped["sample"] != 0 || tt.rejected["sample"] != 0 {
 		t.Errorf("the agent dropped %v and had %v rejected", tt.dropped["sample"], tt.rejected["sample"])
 	}
-	t.Logf("%d samples produced, %d stored", want, storaged.stored())
+
+	// Once more, with nothing left to send: all of it is on disk.
+	storage.kill()
+	storage.start()
+	segments := storage.files("segments/*.seg")
+	seen := map[float64]bool{}
+	stored := storage.stored("acme")
+	for key, samples := range stored {
+		for i, smp := range samples {
+			if i > 0 && smp.GetTimestampMs() <= samples[i-1].GetTimestampMs() {
+				t.Fatalf("%s: sample %d is not newer than the one before", key, i)
+			}
+			if seen[smp.GetValue()] { // every sample has a value of its own
+				t.Fatalf("%s: value %v is stored twice", key, smp.GetValue())
+			}
+			seen[smp.GetValue()] = true
+		}
+	}
+	for v := 1; v <= want; v++ {
+		if !seen[float64(v)] {
+			t.Errorf("sample %d was lost", v)
+		}
+	}
+	if len(stored) != series || len(seen) != want {
+		t.Errorf("%d series with %d samples, want %d with %d", len(stored), len(seen), series, want)
+	}
+	if got := storage.count("someone-else"); got != 0 {
+		t.Errorf("another tenant sees %d samples", got)
+	}
+	t.Logf("%d samples produced, %d stored; %d segments at the last restart", want, len(seen), segments)
 }

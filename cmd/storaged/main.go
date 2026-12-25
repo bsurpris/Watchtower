@@ -3,50 +3,32 @@ package main
 
 import (
 	"context"
-	"net"
+	"fmt"
+	"strconv"
 	"time"
 
-	"google.golang.org/grpc"
-
 	"watchtower/internal/service"
-	storagev1 "watchtower/proto/storage/v1"
+	"watchtower/internal/storaged"
+	"watchtower/pkg/tsdb"
 )
+
+// maxRetentionDays keeps the retention within what a time.Duration can hold.
+const maxRetentionDays = 36500
 
 func main() {
 	service.Main("storaged", ":8084", run)
 }
 
 func run(ctx context.Context, env service.Env) error {
-	// Loopback by default so a local run does not expose an open write endpoint.
-	// The compose file sets GRPC_ADDR so other containers can reach it.
-	ln, err := net.Listen("tcp", service.Getenv("GRPC_ADDR", "127.0.0.1:9084"))
-	if err != nil {
-		return err
+	days, err := strconv.Atoi(service.Getenv("RETENTION_DAYS", "15"))
+	if err != nil || days < 0 || days > maxRetentionDays {
+		return fmt.Errorf("RETENTION_DAYS must be a whole number from 0 (keep for ever) to %d", maxRetentionDays)
 	}
-
-	srv := grpc.NewServer()
-	storagev1.RegisterStorageServiceServer(srv, newServer(env.Registry))
-	env.Log.Info("grpc listening", "addr", ln.Addr().String())
-
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(ln) }()
-
-	select {
-	case err := <-serveErr:
-		return err
-	case <-ctx.Done():
-	}
-
-	// Let in-flight writes finish, but do not wait forever on a stuck client.
-	stopped := make(chan struct{})
-	go func() {
-		srv.GracefulStop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		srv.Stop()
-	}
-	return nil
+	return storaged.Run(ctx, env, storaged.Config{
+		// Loopback by default so a local run does not expose an open write endpoint.
+		// The compose file sets GRPC_ADDR so other containers can reach it.
+		GRPCAddr: service.Getenv("GRPC_ADDR", "127.0.0.1:9084"),
+		DataDir:  service.Getenv("DATA_DIR", "data/storaged"),
+		Engine:   tsdb.Options{Retention: time.Duration(days) * 24 * time.Hour},
+	})
 }

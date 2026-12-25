@@ -54,6 +54,8 @@ func (s *store) stored() int {
 // client is one worker's connection to the store. It fails while down is set,
 // and whenever fail says so.
 type client struct {
+	storagev1.StorageServiceClient // only Write is ever called
+
 	s     *store
 	down  atomic.Bool
 	fail  func(call int) bool // may be nil

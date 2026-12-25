@@ -6,11 +6,23 @@ import "metrics/v1/metrics.proto";
 
 option go_package = "watchtower/proto/storage/v1;storagev1";
 
-// StorageService is how workers hand data to storaged.
+// StorageService is how workers hand data to storaged, and how it is read back.
+//
+// It does not authenticate anyone: the caller vouches for the tenant it names.
 service StorageService {
-  // Write stores a batch. Workers deliver at least once, so the same batch can
-  // arrive more than once and storing it twice must be safe.
+  // Write stores a batch. OK means that every sample it did not have yet is on
+  // disk, synced, except for those that can never be stored, which it counts in its
+  // metrics. Workers deliver at least once, so the same batch can arrive more than
+  // once: a sample no newer than the last one of its series is dropped.
+  //
+  // INVALID_ARGUMENT means that nothing in the batch can ever be stored, because the
+  // batch or its tenant_id is missing. After any other error the batch must be sent
+  // again.
   rpc Write(WriteRequest) returns (WriteResponse);
+
+  // Select streams the series of one tenant that match. A corrupt chunk ends the
+  // stream with DATA_LOSS, so what came before an error is not the whole result.
+  rpc Select(SelectRequest) returns (stream SelectResponse);
 }
 
 message WriteRequest {
@@ -18,3 +30,26 @@ message WriteRequest {
 }
 
 message WriteResponse {}
+
+// LabelMatcher selects the series whose label has exactly this value. The metric
+// name is the label __name__.
+message LabelMatcher {
+  string name = 1;
+  string value = 2;
+}
+
+message SelectRequest {
+  string tenant_id = 1;
+  // All of them must match. None selects every series of the tenant.
+  repeated LabelMatcher matchers = 2;
+  // The time range in milliseconds since the Unix epoch, both ends included.
+  int64 start_ms = 3;
+  int64 end_ms = 4;
+}
+
+// SelectResponse is a part of the result. A series with many samples is spread over
+// consecutive messages: a first series with the same labels as the last one of the
+// message before continues it. Samples are in time order, series in no special order.
+message SelectResponse {
+  repeated metrics.v1.TimeSeries series = 1;
+}

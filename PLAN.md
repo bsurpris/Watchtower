@@ -117,6 +117,89 @@ Agent → ingest → Kafka → worker → storaged. Storage itself is 2b and log
 - Why nothing is lost: every worker writes a partition in offset order, starting at or before
   the committed offset, and the commit only advances past acknowledged records. So a sample
   is only ever behind one already stored if it has been stored itself.
-- For 2b: the worker drops a whole write (up to about 1 MiB of one tenant's records) when
-  storaged answers `InvalidArgument`. Today that only happens for a missing batch. Before
-  storaged validates data, it must refuse only the bad series, or the worker must split.
+- The worker drops a whole write (up to about 1 MiB of one tenant's records) when storaged
+  answers `InvalidArgument`, so storaged must not use it for a single bad series (see 2b).
+
+# Phase 2b: metric storage engine
+
+`pkg/tsdb` is the engine, a library with no networking and no imports from `internal/`.
+`internal/storaged` wraps it in gRPC, so that the pipeline test can run it, and `cmd/storaged`
+is only settings. No new dependencies.
+
+**Order of a write.** Check and drop, append to the WAL, fsync, apply to memory, acknowledge.
+Memory changes only after the fsync. A repeat is therefore only ever dropped because of data
+that is already durable, and a failed write leaves nothing behind that would make its retry look
+like a repeat. Queries never see a sample that a crash could still take away. Startup has to
+restore this rule before it relies on what it reads (below).
+
+- **Identity.** A series ID is FNV-1a 64 over the tenant and the sorted labels (the name as
+  `__name__`), each length-prefixed. A lookup compares the full labels, so a collision is
+  noticed: the newcomer takes the next free ID. IDs join the parts of one file and are keys in
+  memory. Across files series are matched by their labels, never by ID.
+- **Index.** One per tenant: `label=value` to a sorted list of IDs. Matchers are equality only
+  and are answered by intersection. A query reads one tenant's index, so it cannot reach
+  another tenant's series.
+- **WAL.** Files of about 64 MiB. A record holds one group commit (the writes that queued up
+  while the previous fsync ran) and has a length and a CRC-32C. The CRC is seeded with a random
+  number from the file's header, so bytes inside a label can never pass for a record. Each file
+  defines the series it uses, labels included, so files can be read and deleted independently.
+- **fsync before every acknowledgement**, with no option to relax it: the worker commits Kafka
+  offsets on the strength of it. A failed write is cut off the file and can be retried. After a
+  failed fsync the state of the file is unknown, so the engine refuses writes for good and
+  `storaged` exits, to be restarted and recover from disk.
+- **Startup makes durable what it relies on.** The process before may have been killed between a
+  write and its fsync, or have exited because the fsync failed. What it wrote can then be read,
+  from the page cache, and still be gone after a power cut. Calling a resent sample a repeat of
+  it, or deleting log files because of it, would lose acknowledged data. So `Open`:
+  1. syncs the directories down to `wal/` and `segments/`, which may be just as new;
+  2. syncs `segments/` before the replay can delete a log file. A segment's contents are synced
+     before it gets its name, so only the name can be missing;
+  3. writes the last intact record of the newest log file over itself and syncs the file. An
+     fsync alone would not do: after a failed one, Linux takes the pages for written, and the
+     next fsync succeeds without them. Writing the bytes again makes them count as unwritten.
+
+  If any of this fails, `Open` fails, having deleted no log file with samples in it.
+  - One record is enough. Each is synced before the next is written, and each file before the
+    next is created. A process that dies during startup has created no file, so however many
+    quick restarts there are, only the last record of the newest file can be in doubt.
+  - In place, not as a new file with a rename: the bytes are the same, so the file says the same
+    wherever the rewrite is interrupted. On ext4 and XFS it also needs no space, so a full disk
+    does not keep the engine from starting.
+  - An error from a directory above ours is ignored if it says that we may not read it, or that
+    it is on a read-only disk or one that cannot sync directories. Any other error counts.
+  - Syncing a directory again after a failure is taken to be enough. Its entries are in the file
+    system's journal, and ext4 and XFS stop accepting writes when that cannot be written.
+- **Damage in the WAL.** Only the last record of the newest file is ever unsynced. Damage with no
+  valid record after it is a torn write, never acknowledged: it is cut off. Damage with valid
+  records after it is corruption: it is skipped, counted and logged, the rest is kept, and the
+  file is set aside instead of deleted.
+- **Head.** A block per 2-hour window, one Gorilla chunk per series in it. Several windows can
+  be open at once, because partitions catch up at different speeds. A window closes when it is
+  over and has had no writes for 5 minutes (or has been open for two block lengths). A late
+  sample for a closed window opens a new block for it, and later a second segment.
+- **Chunk.** Timestamps are delta-of-delta in buckets of 0, 7, 12, 20 and 64 bits, sized for
+  milliseconds: jitter of up to 64 ms costs 9 bits. Values are XOR with window reuse.
+- **`ts <= lastTs`** is dropped per series and counted. `lastTs` is not stored: on startup it is
+  the newest of the series' samples in segments and WAL.
+- **Segment.** The spec's layout plus a section with each series' tenant and labels, so that a
+  segment needs no other file. Every chunk has its own CRC, checked on each read. The footer CRC
+  covers everything else. Written as `.tmp`, synced, renamed, directory synced. If any of that
+  fails, the file is removed and the window is written again later.
+- **Closing a window** is: segment published, then the WAL files that only served flushed
+  windows deleted. Replay drops `ts <= lastTs` like any write, so a WAL file that outlives its
+  segment adds nothing. That needs a series' samples in segments to be older than the ones only
+  in the WAL, so **windows are flushed strictly oldest first**.
+- **Reads** take the overlapping segments and head blocks as one snapshot, then go through the
+  series one at a time. A corrupt chunk fails the query: partial data is never passed off as
+  complete.
+- **Corrupt segment at startup:** renamed to `.corrupt`, counted, logged, and startup goes on.
+  An I/O error or an unknown version stops startup instead, since the file may be fine.
+- **Retention** deletes a segment once its newest sample is past it. Samples that old are
+  refused (`too_old`), so forgetting such a series' `lastTs` cannot let repeats back in.
+- **Too far ahead** (over 24 h) is refused too. One such sample would block its series until
+  then and pin the WAL.
+- **`storaged` answers `InvalidArgument` only for a missing batch or tenant**, where nothing can
+  be saved. A bad series is skipped and counted, so the worker does not need to split.
+- **`Select` streams**, since a few thousand series already pass gRPC's 4 MiB limit.
+- Not done: compaction, mmap, matchers other than equality. The indexes of all segments are held
+  in memory.

@@ -19,18 +19,30 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	StorageService_Write_FullMethodName = "/storage.v1.StorageService/Write"
+	StorageService_Write_FullMethodName  = "/storage.v1.StorageService/Write"
+	StorageService_Select_FullMethodName = "/storage.v1.StorageService/Select"
 )
 
 // StorageServiceClient is the client API for StorageService service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// StorageService is how workers hand data to storaged.
+// StorageService is how workers hand data to storaged, and how it is read back.
+//
+// It does not authenticate anyone: the caller vouches for the tenant it names.
 type StorageServiceClient interface {
-	// Write stores a batch. Workers deliver at least once, so the same batch can
-	// arrive more than once and storing it twice must be safe.
+	// Write stores a batch. OK means that every sample it did not have yet is on
+	// disk, synced, except for those that can never be stored, which it counts in its
+	// metrics. Workers deliver at least once, so the same batch can arrive more than
+	// once: a sample no newer than the last one of its series is dropped.
+	//
+	// INVALID_ARGUMENT means that nothing in the batch can ever be stored, because the
+	// batch or its tenant_id is missing. After any other error the batch must be sent
+	// again.
 	Write(ctx context.Context, in *WriteRequest, opts ...grpc.CallOption) (*WriteResponse, error)
+	// Select streams the series of one tenant that match. A corrupt chunk ends the
+	// stream with DATA_LOSS, so what came before an error is not the whole result.
+	Select(ctx context.Context, in *SelectRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SelectResponse], error)
 }
 
 type storageServiceClient struct {
@@ -51,15 +63,45 @@ func (c *storageServiceClient) Write(ctx context.Context, in *WriteRequest, opts
 	return out, nil
 }
 
+func (c *storageServiceClient) Select(ctx context.Context, in *SelectRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SelectResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &StorageService_ServiceDesc.Streams[0], StorageService_Select_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SelectRequest, SelectResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type StorageService_SelectClient = grpc.ServerStreamingClient[SelectResponse]
+
 // StorageServiceServer is the server API for StorageService service.
 // All implementations must embed UnimplementedStorageServiceServer
 // for forward compatibility.
 //
-// StorageService is how workers hand data to storaged.
+// StorageService is how workers hand data to storaged, and how it is read back.
+//
+// It does not authenticate anyone: the caller vouches for the tenant it names.
 type StorageServiceServer interface {
-	// Write stores a batch. Workers deliver at least once, so the same batch can
-	// arrive more than once and storing it twice must be safe.
+	// Write stores a batch. OK means that every sample it did not have yet is on
+	// disk, synced, except for those that can never be stored, which it counts in its
+	// metrics. Workers deliver at least once, so the same batch can arrive more than
+	// once: a sample no newer than the last one of its series is dropped.
+	//
+	// INVALID_ARGUMENT means that nothing in the batch can ever be stored, because the
+	// batch or its tenant_id is missing. After any other error the batch must be sent
+	// again.
 	Write(context.Context, *WriteRequest) (*WriteResponse, error)
+	// Select streams the series of one tenant that match. A corrupt chunk ends the
+	// stream with DATA_LOSS, so what came before an error is not the whole result.
+	Select(*SelectRequest, grpc.ServerStreamingServer[SelectResponse]) error
 	mustEmbedUnimplementedStorageServiceServer()
 }
 
@@ -72,6 +114,9 @@ type UnimplementedStorageServiceServer struct{}
 
 func (UnimplementedStorageServiceServer) Write(context.Context, *WriteRequest) (*WriteResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Write not implemented")
+}
+func (UnimplementedStorageServiceServer) Select(*SelectRequest, grpc.ServerStreamingServer[SelectResponse]) error {
+	return status.Error(codes.Unimplemented, "method Select not implemented")
 }
 func (UnimplementedStorageServiceServer) mustEmbedUnimplementedStorageServiceServer() {}
 func (UnimplementedStorageServiceServer) testEmbeddedByValue()                        {}
@@ -112,6 +157,17 @@ func _StorageService_Write_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _StorageService_Select_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(SelectRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(StorageServiceServer).Select(m, &grpc.GenericServerStream[SelectRequest, SelectResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type StorageService_SelectServer = grpc.ServerStreamingServer[SelectResponse]
+
 // StorageService_ServiceDesc is the grpc.ServiceDesc for StorageService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -124,6 +180,12 @@ var StorageService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _StorageService_Write_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "Select",
+			Handler:       _StorageService_Select_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "storage/v1/storage.proto",
 }

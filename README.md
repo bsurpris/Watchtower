@@ -4,21 +4,23 @@ A basic observability platform. One Go module, one binary per service.
 
 Phase 1 (the telemetry agent, the ingestion service and a load generator) is described
 in [Phase 1: agent and ingest](#phase-1-agent-and-ingest). Phase 2 has begun with the
-[Kafka pipeline](#phase-2a-the-kafka-pipeline) from ingest through `worker` to `storaged`.
-`storaged` does not store anything yet, and `query` and `alerter` are still skeletons.
+[Kafka pipeline](#phase-2a-the-kafka-pipeline) from ingest through `worker` to `storaged`, and
+the [metric storage engine](#phase-2b-metric-storage) in it. Logs are not stored yet, and
+`query` and `alerter` are still skeletons.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `cmd/` | `agent`, `ingest`, `loadgen`, `worker`, and the skeletons `storaged`, `query`, `alerter` |
+| `cmd/` | `agent`, `ingest`, `loadgen`, `worker`, `storaged`, and the skeletons `query`, `alerter` |
 | `proto/` | `.proto` files and the Go code generated from them |
 | `internal/agent/` | The agent: `collect`, `statsd`, `logtail`, `batcher`, `queue`, `sender`, plus `item`, `metrics` and the wiring in `agent.go` |
 | `internal/ingest/` | Ingest: `auth`, `ratelimit`, `validate`, `dedup`, `sink`, `server` |
 | `internal/worker/` | Kafka consumer that writes to `storaged` |
-| `internal/integration/` | End-to-end tests: a real ingest and real agents on loopback, and the whole pipeline with an in-process Kafka |
+| `internal/storaged/` | The gRPC service around the storage engine |
+| `internal/integration/` | End-to-end tests: a real ingest and real agents on loopback, and the whole pipeline with an in-process Kafka and a real `storaged` process |
 | `internal/` | also `backoff`, `clock`, `ratelog`, `grpczstd`, `loadgen`, `testutil`, and from the first skeleton `ratelimit`, `kafka`, `querylang`, `cache`, `alerts`, `service` |
-| `pkg/tsdb/` | Storage engine: a pure library with no networking |
+| `pkg/tsdb/` | Metric storage engine: a pure library with no networking |
 | `configs/` | `tenants.yaml` for ingest |
 | `scripts/` | `demo.sh` |
 | `deploy/` | `Dockerfile`, `compose/`, `k8s/` |
@@ -317,7 +319,7 @@ twice. The consumer must tolerate that.
 
 **Order.** With `--send-workers 1` (the default) an agent sends its batches oldest first,
 one at a time, so each series arrives in time order. Storage that drops samples no newer
-than what it has (planned for `storaged`) relies on this. A retry can repeat an earlier batch,
+than what it has, as `storaged` does, relies on this. A retry can repeat an earlier batch,
 which is a duplicate and not new data. With more send workers the order is lost, and there
 is none between two agents writing the same series.
 
@@ -448,6 +450,8 @@ The Kafka tests run against franz-go's in-process broker (`kfake`), so they need
 | `KAFKA_PARTITIONS` | `worker` | `12`, used only to create a missing topic |
 | `STORAGED_ADDR` | `worker` | `localhost:9084` |
 | `GRPC_ADDR` | `storaged` | `127.0.0.1:9084` |
+| `DATA_DIR` | `storaged` | `data/storaged`; in compose `/var/lib/watchtower`, the `storaged-data` volume |
+| `RETENTION_DAYS` | `storaged` | `15`; `0` keeps metrics for ever. Compose passes it on from the shell |
 
 # Phase 2a: the Kafka pipeline
 
@@ -496,7 +500,7 @@ that dies without leaving the group keeps its partitions until the broker's sess
 **What that guarantees.** Delivery from Kafka to `storaged` is at least once: a crash or a
 rebalance repeats records and does not skip them. Every worker writes a partition in offset
 order, starting at or before the committed offset, so a sample behind the newest stored one
-of its series has been stored already. That is what will let `storaged` drop it.
+of its series has been stored already. That is what lets `storaged` drop it.
 
 Metrics on `:8083/metrics`: `worker_batches_written_total`, `worker_samples_written_total`,
 `worker_write_retries_total`, `worker_records_dropped_total{reason}` (`decode`, `rejected`),
@@ -504,9 +508,185 @@ Metrics on `:8083/metrics`: `worker_batches_written_total`, `worker_samples_writ
 
 **Not there yet.**
 
-* `storaged` only counts what it receives. Its acknowledgement does not yet mean the data is
-  on disk, so nothing is durable past Kafka until the storage engine (2b).
 * Nothing consumes `logs` (2c). Lines wait there for as long as the topic's retention keeps
   them.
 * Kafka connections are plaintext and unauthenticated.
 * The broker here is a single node, so "all in-sync replicas" is one copy.
+
+# Phase 2b: metric storage
+
+`storaged` keeps metrics on disk with the engine in `pkg/tsdb`: a write-ahead log, compressed
+chunks in memory for the current two hours, and immutable segment files for everything older.
+
+```
+ Write ─> drop repeats ─> WAL, fsync ─> head: a chunk per series ──2 h window over──> segment
+                              │                    │                                     │
+                              └── then: OK         └──────────── Select merges ──────────┘
+```
+
+## What an acknowledgement means
+
+When `Write` answers OK, every sample in it is on disk: written to the log and fsynced (on macOS
+with `F_FULLFSYNC`). It survives `storaged` being killed and the machine losing power, as far as
+the disk honours a flush. There is no setting to relax this, because the worker commits its
+Kafka offsets on the strength of it. Writes that arrive during an fsync share the next one.
+
+Some samples are not stored, and are counted in `storaged_samples_dropped_total`:
+
+| `reason` | Meaning |
+| --- | --- |
+| `not_newer` | Not newer than the last sample of its series. Normally a repeat, since delivery is at least once. Also a sample that comes late: a series only moves forward in time |
+| `too_old` | Older than the retention |
+| `too_new` | More than 24 hours ahead of `storaged`'s clock. It would block its series until then |
+| `invalid_series` | No metric name, a label without a name or value, or a label twice. Ingest refuses all of these already |
+
+A bad series or sample is skipped and the rest of the batch is stored. `InvalidArgument` is
+only for a write with no batch or no tenant. Any other error means "send it again", which is
+always safe.
+
+If the disk is full, writes fail with `Unavailable` and go on once there is room; queries keep
+working. If an fsync fails, nobody knows what is on disk, so `storaged` exits with an error, and
+compose starts it again. See the next section for what happens then.
+
+## Startup
+
+The log may end with a write that was never fsynced: `storaged` was killed just before the fsync,
+or the fsync failed. That write was not acknowledged, so the worker sends it again. But it can
+often still be read, from the operating system's cache, although a power cut would take it away.
+`storaged` must not answer "already have it" on that basis. So before it opens its port, it
+
+1. syncs the directories it uses, so that files created or renamed just before a crash stay;
+2. reads the segments' indexes and replays the log;
+3. cuts an incomplete write off the end of the log, writes the last complete one again, over
+   itself, and fsyncs it. After a failed fsync, another one alone can report success for data
+   that never reached the disk;
+4. deletes the log files that segments have replaced.
+
+After a failed fsync, then, the restart either finds the write and makes it durable, or does not
+find it and stores it when it is sent again. Everything acknowledged earlier had been fsynced
+already.
+
+If the disk still refuses, `storaged` does not start: it logs the error (`make the end of the log
+durable: …` for step 3) and exits, and tries again each time it is restarted. Nothing is
+acknowledged and no logged sample is deleted meanwhile, and the data waits in Kafka. If that does
+not end, look at the disk.
+
+## Reading
+
+`storage.v1.StorageService/Select` ([proto](proto/storage/v1/storage.proto)) takes a tenant, label
+matchers and a time range in milliseconds, both ends included. It streams the series that have
+every one of the labels. The metric name is the label `__name__`; no matchers means all series
+of the tenant.
+
+```sh
+go run github.com/bufbuild/buf/cmd/buf@v1.72.0 curl --schema proto --protocol grpc --http2-prior-knowledge \
+  -d '{"tenant_id":"acme","matchers":[{"name":"__name__","value":"host_memory_used_ratio"}],"start_ms":0,"end_ms":9999999999999}' \
+  http://localhost:9084/storage.v1.StorageService/Select
+```
+
+Like the rest of `storaged`, it trusts its caller about the tenant. Keep the port private.
+
+## Files
+
+```
+DATA_DIR/metrics/
+  LOCK                    held while a process uses the directory
+  wal/00000001.wal        write-ahead log, a new file at 64 MiB and when a window closes
+  segments/00000001.seg   one closed window
+```
+
+Integers are little endian. Checksums are CRC-32C.
+
+**Log file.** A header (magic, version, two random numbers, checksum), then records. A record is a
+marker (the first random number), a length, a checksum (which starts from the second), and one
+group of writes: definitions of the series the file has not mentioned yet, and samples.
+
+**Segment file.**
+
+| Part | Contents |
+| --- | --- |
+| header | magic, version, minT, maxT |
+| chunks | per series: sample count, compressed samples, checksum |
+| series | tenant and labels of every series, zstd |
+| index | per series: ID, offset, length, minT, maxT |
+| footer | offsets of the series and the index, checksum of everything but the chunks, magic |
+
+**Chunk.** Gorilla compression: the change in the interval between timestamps in 1, 9, 15, 24 or 68
+bits, and the XOR of each value with the one before. A constant series with a steady interval
+takes 0.3 bytes a sample. With a few milliseconds of jitter and random values from 0 to 99 it
+takes 3.5, against 16 uncompressed.
+
+**Series ID.** FNV-1a 64 of the tenant and the sorted labels. Series are always compared by their
+labels, so two that hash alike are kept apart.
+
+## Life of a window
+
+A window covers two hours, aligned to the epoch. It becomes a segment five minutes after it has ended
+and has had no more writes, or after being open for four hours if late samples keep trickling in.
+Late samples for a window that is a segment already get a second segment. The segment is
+written under a temporary name, synced, renamed, and read back, and only then are the log files
+nobody else needs deleted. A crash at any point in between leaves some samples in both places,
+and the replay at startup skips those. If the crash came right after the renaming, startup first
+makes the new name durable, and only then deletes the log files.
+
+A segment is deleted once its newest sample is older than `RETENTION_DAYS`, by the machine's
+clock. So data lives up to two hours longer than that.
+
+## When files are damaged
+
+Nothing that fails its checksum is returned as data.
+
+| Damage | What happens |
+| --- | --- |
+| Incomplete end of the newest log file | Expected after a crash: it was never acknowledged. It is cut off and startup goes on |
+| Elsewhere in the log | That record is skipped, and later samples of series it defined. The rest is replayed. The file ends up as `.wal.corrupt` instead of being deleted. `storaged_corrupt_total{kind="wal_record"}` |
+| Header, series, index or footer of a segment | At startup the file is renamed to `.seg.corrupt` and skipped. `kind="segment"`. **Queries then miss its samples without an error** |
+| A chunk in a segment | Found by the query that reads it, which fails with `DataLoss`. `kind="chunk"` |
+| A version this program does not know | `storaged` does not start, and leaves the file alone |
+| The disk reports an error while startup reads or syncs | `storaged` does not start, since the files may be fine. See [Startup](#startup) |
+
+All but the first are logged at error level. `.corrupt` files are never deleted by `storaged`.
+
+## Metrics
+
+On `:8084/metrics`: `storaged_samples_received_total`, `storaged_samples_stored_total`,
+`storaged_samples_dropped_total{reason}`, `storaged_corrupt_total{kind}`,
+`storaged_maintenance_errors_total`, and the gauges `storaged_series`, `storaged_head_blocks`,
+`storaged_head_samples`, `storaged_segments`, `storaged_segment_bytes`, `storaged_wal_files`,
+`storaged_wal_bytes`.
+
+## Limits
+
+* **One node, one copy.** Losing the disk loses the metrics. Kafka still has what its topic's
+  retention has kept, but the worker's group has to be reset by hand to read it again.
+* **Late samples are lost** (counted as `not_newer`) if their series has newer ones already. Two agents
+  sending the same series lose some of each other's.
+* **Damage to the very last log record** looks the same as an interrupted write, so it is cut off
+  with a warning although it may have been acknowledged.
+* **No compaction.** There are at least 12 segments a day, more after late data.
+* **Every segment's index is in memory**, about 40 bytes per series and segment, besides the labels
+  of all series. A series is forgotten when its last segment is deleted.
+* **Matchers compare for equality only.** No regular expressions, no negation.
+* **Retention goes by the clock.** A clock that jumps far ahead deletes data.
+* **Startup reads the whole log** before the port opens: the samples of the last two hours or so,
+  more if late ones keep an old window open. The worker retries until then.
+* On systems other than Linux and macOS the data directory is not locked.
+
+## Tests
+
+`go test ./pkg/tsdb` covers, besides the ordinary cases: a log cut off at every byte, and every
+single byte of a log and a segment damaged in turn. Crashes are tested on a simulated disk that
+keeps what a killed process leaves (all it wrote) apart from what a power cut leaves (what was
+synced, and after a failed fsync not even that):
+
+* a kill before every disk operation, a second kill before every operation of the restart, the
+  last write sent again, then a power cut;
+* every write and sync failing in turn, once and twice in a row, then a power cut;
+* random writes, kills, restarts, repeats and power cuts, compared with a plain map.
+
+`cmd/storaged` kills the real program in the middle of writes, and the pipeline test does the same
+under a running worker. The fuzz tests run one at a time:
+
+```sh
+go test ./pkg/tsdb -run '^$' -fuzz '^FuzzChunkRoundTrip$' -fuzztime 2m
+```

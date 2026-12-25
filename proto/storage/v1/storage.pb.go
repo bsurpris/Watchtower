@@ -102,6 +102,177 @@ func (*WriteResponse) Descriptor() ([]byte, []int) {
 	return file_storage_v1_storage_proto_rawDescGZIP(), []int{1}
 }
 
+// LabelMatcher selects the series whose label has exactly this value. The metric
+// name is the label __name__.
+type LabelMatcher struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Value         string                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LabelMatcher) Reset() {
+	*x = LabelMatcher{}
+	mi := &file_storage_v1_storage_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LabelMatcher) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LabelMatcher) ProtoMessage() {}
+
+func (x *LabelMatcher) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_v1_storage_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LabelMatcher.ProtoReflect.Descriptor instead.
+func (*LabelMatcher) Descriptor() ([]byte, []int) {
+	return file_storage_v1_storage_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *LabelMatcher) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *LabelMatcher) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
+type SelectRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	TenantId string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	// All of them must match. None selects every series of the tenant.
+	Matchers []*LabelMatcher `protobuf:"bytes,2,rep,name=matchers,proto3" json:"matchers,omitempty"`
+	// The time range in milliseconds since the Unix epoch, both ends included.
+	StartMs       int64 `protobuf:"varint,3,opt,name=start_ms,json=startMs,proto3" json:"start_ms,omitempty"`
+	EndMs         int64 `protobuf:"varint,4,opt,name=end_ms,json=endMs,proto3" json:"end_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SelectRequest) Reset() {
+	*x = SelectRequest{}
+	mi := &file_storage_v1_storage_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SelectRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SelectRequest) ProtoMessage() {}
+
+func (x *SelectRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_v1_storage_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SelectRequest.ProtoReflect.Descriptor instead.
+func (*SelectRequest) Descriptor() ([]byte, []int) {
+	return file_storage_v1_storage_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *SelectRequest) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+func (x *SelectRequest) GetMatchers() []*LabelMatcher {
+	if x != nil {
+		return x.Matchers
+	}
+	return nil
+}
+
+func (x *SelectRequest) GetStartMs() int64 {
+	if x != nil {
+		return x.StartMs
+	}
+	return 0
+}
+
+func (x *SelectRequest) GetEndMs() int64 {
+	if x != nil {
+		return x.EndMs
+	}
+	return 0
+}
+
+// SelectResponse is a part of the result. A series with many samples is spread over
+// consecutive messages: a first series with the same labels as the last one of the
+// message before continues it. Samples are in time order, series in no special order.
+type SelectResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Series        []*v1.TimeSeries       `protobuf:"bytes,1,rep,name=series,proto3" json:"series,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SelectResponse) Reset() {
+	*x = SelectResponse{}
+	mi := &file_storage_v1_storage_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SelectResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SelectResponse) ProtoMessage() {}
+
+func (x *SelectResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_storage_v1_storage_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SelectResponse.ProtoReflect.Descriptor instead.
+func (*SelectResponse) Descriptor() ([]byte, []int) {
+	return file_storage_v1_storage_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *SelectResponse) GetSeries() []*v1.TimeSeries {
+	if x != nil {
+		return x.Series
+	}
+	return nil
+}
+
 var File_storage_v1_storage_proto protoreflect.FileDescriptor
 
 const file_storage_v1_storage_proto_rawDesc = "" +
@@ -110,9 +281,20 @@ const file_storage_v1_storage_proto_rawDesc = "" +
 	"storage.v1\x1a\x18metrics/v1/metrics.proto\"=\n" +
 	"\fWriteRequest\x12-\n" +
 	"\x05batch\x18\x01 \x01(\v2\x17.metrics.v1.MetricBatchR\x05batch\"\x0f\n" +
-	"\rWriteResponse2N\n" +
+	"\rWriteResponse\"8\n" +
+	"\fLabelMatcher\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\x94\x01\n" +
+	"\rSelectRequest\x12\x1b\n" +
+	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x124\n" +
+	"\bmatchers\x18\x02 \x03(\v2\x18.storage.v1.LabelMatcherR\bmatchers\x12\x19\n" +
+	"\bstart_ms\x18\x03 \x01(\x03R\astartMs\x12\x15\n" +
+	"\x06end_ms\x18\x04 \x01(\x03R\x05endMs\"@\n" +
+	"\x0eSelectResponse\x12.\n" +
+	"\x06series\x18\x01 \x03(\v2\x16.metrics.v1.TimeSeriesR\x06series2\x91\x01\n" +
 	"\x0eStorageService\x12<\n" +
-	"\x05Write\x12\x18.storage.v1.WriteRequest\x1a\x19.storage.v1.WriteResponseB'Z%watchtower/proto/storage/v1;storagev1b\x06proto3"
+	"\x05Write\x12\x18.storage.v1.WriteRequest\x1a\x19.storage.v1.WriteResponse\x12A\n" +
+	"\x06Select\x12\x19.storage.v1.SelectRequest\x1a\x1a.storage.v1.SelectResponse0\x01B'Z%watchtower/proto/storage/v1;storagev1b\x06proto3"
 
 var (
 	file_storage_v1_storage_proto_rawDescOnce sync.Once
@@ -126,21 +308,29 @@ func file_storage_v1_storage_proto_rawDescGZIP() []byte {
 	return file_storage_v1_storage_proto_rawDescData
 }
 
-var file_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_storage_v1_storage_proto_goTypes = []any{
 	(*WriteRequest)(nil),   // 0: storage.v1.WriteRequest
 	(*WriteResponse)(nil),  // 1: storage.v1.WriteResponse
-	(*v1.MetricBatch)(nil), // 2: metrics.v1.MetricBatch
+	(*LabelMatcher)(nil),   // 2: storage.v1.LabelMatcher
+	(*SelectRequest)(nil),  // 3: storage.v1.SelectRequest
+	(*SelectResponse)(nil), // 4: storage.v1.SelectResponse
+	(*v1.MetricBatch)(nil), // 5: metrics.v1.MetricBatch
+	(*v1.TimeSeries)(nil),  // 6: metrics.v1.TimeSeries
 }
 var file_storage_v1_storage_proto_depIdxs = []int32{
-	2, // 0: storage.v1.WriteRequest.batch:type_name -> metrics.v1.MetricBatch
-	0, // 1: storage.v1.StorageService.Write:input_type -> storage.v1.WriteRequest
-	1, // 2: storage.v1.StorageService.Write:output_type -> storage.v1.WriteResponse
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	5, // 0: storage.v1.WriteRequest.batch:type_name -> metrics.v1.MetricBatch
+	2, // 1: storage.v1.SelectRequest.matchers:type_name -> storage.v1.LabelMatcher
+	6, // 2: storage.v1.SelectResponse.series:type_name -> metrics.v1.TimeSeries
+	0, // 3: storage.v1.StorageService.Write:input_type -> storage.v1.WriteRequest
+	3, // 4: storage.v1.StorageService.Select:input_type -> storage.v1.SelectRequest
+	1, // 5: storage.v1.StorageService.Write:output_type -> storage.v1.WriteResponse
+	4, // 6: storage.v1.StorageService.Select:output_type -> storage.v1.SelectResponse
+	5, // [5:7] is the sub-list for method output_type
+	3, // [3:5] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_storage_v1_storage_proto_init() }
@@ -154,7 +344,7 @@ func file_storage_v1_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_storage_v1_storage_proto_rawDesc), len(file_storage_v1_storage_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,7 +31,13 @@ import (
 	telemetryv1 "watchtower/proto/telemetry/v1"
 )
 
-func TestMain(m *testing.M) { goleak.VerifyTestMain(m, testutil.LeakOptions()...) }
+func TestMain(m *testing.M) {
+	if os.Getenv(storagedAddrEnv) != "" { // started by a test, to be storaged
+		runStoraged()
+		return
+	}
+	goleak.VerifyTestMain(m, testutil.LeakOptions()...)
+}
 
 // ---------------------------------------------------------------- the sink
 
