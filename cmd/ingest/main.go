@@ -14,7 +14,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	"watchtower/internal/ingest/server"
 	"watchtower/internal/ingest/sink"
 	"watchtower/internal/ingest/validate"
+	"watchtower/internal/kafka"
 )
 
 func main() {
@@ -71,6 +74,9 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
 	var (
 		grpcAddr   = fs.String("grpc-addr", ":9100", "gRPC listen address")
+		sinkKind   = fs.String("sink", "memory", "where accepted batches go: memory (lost on exit, for development) or kafka")
+		brokers    = fs.String("kafka-brokers", "localhost:19092", "comma-separated Kafka brokers, with --sink=kafka")
+		partitions = fs.Int("kafka-partitions", kafka.DefaultPartitions, "partitions of the metrics and logs topics, if they have to be created")
 		httpAddr   = fs.String("http-addr", ":9102", "HTTP listen address (/metrics, and /debug/sink with --dev)")
 		tenants    = fs.String("tenants", "configs/tenants.yaml", "tenants file: SHA-256 of each API key mapped to its tenant and limits")
 		dev        = fs.Bool("dev", false, "enable gRPC reflection and the /debug/sink fault-injection endpoint")
@@ -107,10 +113,45 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 		return err
 	}
 
-	memSink := sink.NewMemory(sink.MemoryOptions{})
+	var (
+		out       sink.Sink
+		debugSink http.Handler // fault injection, which only the memory sink has
+	)
+	switch *sinkKind {
+	case "memory":
+		log.Warn("batches are kept in memory only and are lost when ingest exits; use --sink=kafka to keep them")
+		m := sink.NewMemory(sink.MemoryOptions{})
+		out, debugSink = m, m.DebugHandler()
+	case "kafka":
+		if *partitions < 1 || *partitions > math.MaxInt32 {
+			return fmt.Errorf("--kafka-partitions must be positive, got %d", *partitions)
+		}
+		k, err := sink.NewKafka(sink.KafkaOptions{Brokers: strings.Split(*brokers, ",")})
+		if err != nil {
+			return err
+		}
+		defer k.Close() // after the server has stopped: deferred calls run last
+
+		// In the background, so ingest is up (and refusing batches) even while
+		// the broker is not.
+		setupCtx, stopSetup := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			err := kafka.EnsureTopicsRetrying(setupCtx, log, k.Client(), int32(*partitions), kafka.MetricsTopic, kafka.LogsTopic)
+			if err != nil && setupCtx.Err() == nil {
+				log.Error("topic setup failed", "err", err)
+			}
+		}()
+		defer func() { stopSetup(); <-done }()
+		out = k
+	default:
+		return fmt.Errorf("--sink must be memory or kafka, got %q", *sinkKind)
+	}
+
 	srv := server.New(server.Options{
 		Auth:           store,
-		Sink:           memSink,
+		Sink:           out,
 		Limits:         limits,
 		DedupTTL:       *dedupTTL,
 		DedupCap:       *dedupCap,
@@ -120,7 +161,7 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 		KeepaliveMin:   *keepalive,
 		ShutdownGrace:  *shutdownTO,
 		Dev:            *dev,
-		DebugSink:      memSink.DebugHandler(),
+		DebugSink:      debugSink,
 		Logger:         log,
 	})
 

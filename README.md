@@ -3,18 +3,20 @@
 A basic observability platform. One Go module, one binary per service.
 
 Phase 1 (the telemetry agent, the ingestion service and a load generator) is described
-in [Phase 1: agent and ingest](#phase-1-agent-and-ingest). The services after ingest
-(`worker`, `storaged`, `query`, `alerter`) are still skeletons.
+in [Phase 1: agent and ingest](#phase-1-agent-and-ingest). Phase 2 has begun with the
+[Kafka pipeline](#phase-2a-the-kafka-pipeline) from ingest through `worker` to `storaged`.
+`storaged` does not store anything yet, and `query` and `alerter` are still skeletons.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `cmd/` | `agent`, `ingest`, `loadgen`, and the skeletons `worker`, `storaged`, `query`, `alerter` |
+| `cmd/` | `agent`, `ingest`, `loadgen`, `worker`, and the skeletons `storaged`, `query`, `alerter` |
 | `proto/` | `.proto` files and the Go code generated from them |
 | `internal/agent/` | The agent: `collect`, `statsd`, `logtail`, `batcher`, `queue`, `sender`, plus `item`, `metrics` and the wiring in `agent.go` |
 | `internal/ingest/` | Ingest: `auth`, `ratelimit`, `validate`, `dedup`, `sink`, `server` |
-| `internal/integration/` | End-to-end tests: a real ingest and real agents on loopback |
+| `internal/worker/` | Kafka consumer that writes to `storaged` |
+| `internal/integration/` | End-to-end tests: a real ingest and real agents on loopback, and the whole pipeline with an in-process Kafka |
 | `internal/` | also `backoff`, `clock`, `ratelog`, `grpczstd`, `loadgen`, `testutil`, and from the first skeleton `ratelimit`, `kafka`, `querylang`, `cache`, `alerts`, `service` |
 | `pkg/tsdb/` | Storage engine: a pure library with no networking |
 | `configs/` | `tenants.yaml` for ingest |
@@ -49,7 +51,7 @@ All bound to `127.0.0.1` on the host. `/metrics` is served by every service.
 | Service | Port |
 | --- | --- |
 | agent | 9101 HTTP (`/metrics`, `/healthz`, `POST /v1/statsd`), 8125 UDP (StatsD) |
-| ingest | 9100 gRPC, 9102 HTTP (`/metrics`, and with `--dev` `/debug/sink`) |
+| ingest | 9100 gRPC, 9102 HTTP (`/metrics`, and with `--dev` and the memory sink `/debug/sink`) |
 | worker | 8083 |
 | storaged | 8084, plus 9084 for the gRPC API |
 | query | 8085 |
@@ -93,8 +95,10 @@ curl -s localhost:9101/metrics | grep '^agent_'
 curl -s localhost:9102/metrics | grep '^ingest_'
 ```
 
-Ingest holds batches in memory in Phase 1 (`MemorySink`); see what it has with
-`curl localhost:9102/metrics | grep accepted`. To make a key for `tenants.yaml`:
+Started like this, ingest holds batches in memory and loses them when it exits; with
+`--sink=kafka` it writes them to Kafka (see [Phase 2a](#phase-2a-the-kafka-pipeline)). See
+what it has accepted with `curl localhost:9102/metrics | grep accepted`. To make a key for
+`tenants.yaml`:
 
 ```sh
 echo -n 'my-secret-key' | bin/ingest hash-key
@@ -168,7 +172,10 @@ collector failures) are rate-limited, and the counters carry the exact numbers.
 | `--grpc-addr` | `:9100` | gRPC listen address |
 | `--http-addr` | `:9102` | `/metrics`, and with `--dev` `/debug/sink` |
 | `--tenants` | `configs/tenants.yaml` | Tenants file, see below |
-| `--dev` | `false` | gRPC reflection and `/debug/sink` fault injection |
+| `--dev` | `false` | gRPC reflection, and `/debug/sink` fault injection with the memory sink |
+| `--sink` | `memory` | Where accepted batches go: `memory` (lost on exit) or `kafka` |
+| `--kafka-brokers` | `localhost:19092` | Comma-separated, with `--sink=kafka` |
+| `--kafka-partitions` | `12` | Partitions of the `metrics` and `logs` topics, if ingest has to create them |
 | `--log-level` | `info` | |
 | `--max-recv-msg-size` | `8388608` | Largest request, in bytes after decompression |
 | `--max-series-per-request` | `5000` | |
@@ -194,7 +201,7 @@ tenants:
 The file holds only hashes. The demo keys in `configs/tenants.yaml` (`acme-demo-key`,
 `tiny-demo-key`) are public and for local use.
 
-### `/debug/sink` (with `--dev`)
+### `/debug/sink` (with `--dev`, memory sink only)
 
 `POST /debug/sink?down=true|false&latency=200ms&error_rate=0.1` makes the in-memory sink
 fail, slow down or fail at random, so you can watch the agent recover. Only the parameters
@@ -304,12 +311,13 @@ waits for that write too, so that no newer batch slips ahead of the one being wr
 **At-least-once from agent to ingest, with a best-effort dedup in between.** A batch is
 retried until ingest says OK, so a lost response means the batch is sent again, under the
 same `batch_id`. Ingest remembers recent ids and answers `duplicate=true` without producing
-again. That memory is per ingest process and bounded, so a restart of ingest, or a retry
-after more than `--dedup-ttl`, can produce a batch twice. The consumer must tolerate that.
+again. That memory is per ingest process and bounded, so a restart of ingest, a retry after
+more than `--dedup-ttl`, or a produce that was only partly acknowledged, can produce data
+twice. The consumer must tolerate that.
 
 **Order.** With `--send-workers 1` (the default) an agent sends its batches oldest first,
 one at a time, so each series arrives in time order. Storage that drops samples no newer
-than what it has (planned for Phase 2) relies on this. A retry can repeat an earlier batch,
+than what it has (planned for `storaged`) relies on this. A retry can repeat an earlier batch,
 which is a duplicate and not new data. With more send workers the order is lost, and there
 is none between two agents writing the same series.
 
@@ -374,8 +382,11 @@ produce, and the rest are cut off after `--shutdown-timeout`.
   it answers 503 rather than dropping.
 * **One ingest address, no TLS.** `--tls-ca` and `--insecure=false` are hooks. Ingest
   serves plaintext gRPC, and `/v1/statsd` and `/metrics` are unauthenticated.
-* **The sink is in memory.** Ingest acknowledges after `MemorySink`; there is no Kafka yet
-  (Phase 2), so a restart of ingest loses what it held.
+* **The default sink is in memory.** With `--sink=memory` a restart of ingest loses what
+  it held. Use `--sink=kafka` to keep it.
+* **Old backlog is refused.** Ingest rejects samples older than `--max-past` (1h), so after
+  an outage longer than that, the oldest of an agent's backlog is counted as
+  `timestamp_too_old` and not stored. Raise the flag to take it.
 * **Metrics for a tenant label** on ingest are unbounded in the tenant count.
 
 ## Demo
@@ -422,6 +433,7 @@ loopback port with real agents against it:
 8. gzip and zstd end to end, measured on the wire
 
 Tests use `Eventually` rather than sleeps, injected clocks and random sources, and `goleak`.
+The Kafka tests run against franz-go's in-process broker (`kfake`), so they need no Docker.
 
 # The rest of the platform
 
@@ -433,13 +445,68 @@ Tests use `Eventually` rather than sleeps, injected clocks and random sources, a
 | `KAFKA_BROKERS` | `worker` | `localhost:19092` |
 | `KAFKA_TOPIC` | `worker` | `metrics` |
 | `KAFKA_GROUP` | `worker` | `watchtower-worker` |
+| `KAFKA_PARTITIONS` | `worker` | `12`, used only to create a missing topic |
 | `STORAGED_ADDR` | `worker` | `localhost:9084` |
 | `GRPC_ADDR` | `storaged` | `127.0.0.1:9084` |
 
-## Data path after ingest
+# Phase 2a: the Kafka pipeline
 
-`worker` reads records from Kafka, decodes each as a `MetricBatch`, and sends it
-to `storaged` with the `StorageService.Write` gRPC call ([proto/storage/v1](proto/storage/v1/storage.proto)).
-Offsets are committed only after `storaged` accepts the data, so delivery is
-at-least-once. `storaged` accepts batches but does not store them yet, because
-`pkg/tsdb` has no storage engine, and nothing produces records into the topic yet.
+```
+ ingest ──produce, acks=all──> Kafka ──consumer group──> worker ──gRPC Write──> storaged
+ (--sink=kafka)          metrics, logs topics      (commit after the ack)
+```
+
+`make up` runs it all. To run the services outside compose, with only the broker in Docker:
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml up -d redpanda
+bin/storaged
+bin/worker
+bin/ingest --sink=kafka --tenants=configs/tenants.yaml
+```
+
+**Topics.** `metrics` and `logs`, 12 partitions each. Ingest and the worker create them if
+they are missing. A topic that already has another partition count is left as it is, with
+a warning.
+
+**Records.** One record per series, holding a `metrics.v1.MetricBatch`: the authenticated
+tenant, the metric name, the other labels sorted, and that series' samples in time order.
+Log lines with one label set share a record, a `telemetry.v1.WriteRequest`. The batch's id
+is in the `batch_id` header.
+
+**Partition key.** A hash of the tenant and the series' labels. A series therefore stays on
+one partition, where its samples keep their order, and one busy tenant is spread over all
+of them. Changing the partition count moves series to other partitions, and samples still
+waiting on the old one can then be overtaken.
+
+**Ingest** answers OK only once every record of a batch is acknowledged by all in-sync
+replicas. If Kafka cannot be reached the agent gets `Unavailable` or `DeadlineExceeded` and
+retries. Records already sent to the broker may still be written later, so the retry can
+duplicate them.
+
+**Worker.** It reads a batch of records, writes them to `storaged` (one call per tenant for
+each megabyte or so of a partition), and commits offsets only after `storaged` has
+acknowledged. Auto-commit is off. A failed write is retried with backoff for as long as it
+takes. When the group rebalances, what has been acknowledged is committed before the
+partitions move; a worker that is in the middle of a poll, or stuck retrying against a
+`storaged` that is down, stops at the next write and reads the rest again later. A worker
+that dies without leaving the group keeps its partitions until the broker's session timeout
+(45s) runs out, so after a crash their data waits that long.
+
+**What that guarantees.** Delivery from Kafka to `storaged` is at least once: a crash or a
+rebalance repeats records and does not skip them. Every worker writes a partition in offset
+order, starting at or before the committed offset, so a sample behind the newest stored one
+of its series has been stored already. That is what will let `storaged` drop it.
+
+Metrics on `:8083/metrics`: `worker_batches_written_total`, `worker_samples_written_total`,
+`worker_write_retries_total`, `worker_records_dropped_total{reason}` (`decode`, `rejected`),
+`worker_rebalance_rewinds_total`, `worker_commit_errors_total`.
+
+**Not there yet.**
+
+* `storaged` only counts what it receives. Its acknowledgement does not yet mean the data is
+  on disk, so nothing is durable past Kafka until the storage engine (2b).
+* Nothing consumes `logs` (2c). Lines wait there for as long as the topic's retention keeps
+  them.
+* Kafka connections are plaintext and unauthenticated.
+* The broker here is a single node, so "all in-sync replicas" is one copy.

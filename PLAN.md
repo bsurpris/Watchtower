@@ -87,3 +87,36 @@ tests, loadgen, demo, README, M6 spill only if everything else is done.
     This replaces M6's "replay whenever the memory queue drains": replay does not wait for
     that. The cost is that new data waits behind a backlog. `--send-workers` above 1 also
     reorders; the agent warns about it rather than refusing it.
+
+# Phase 2a: Kafka pipeline
+
+Agent → ingest → Kafka → worker → storaged. Storage itself is 2b and logs storage is 2c, so in
+2a storaged still only counts what it receives: its acknowledgement does not mean "on disk".
+
+- Topics `metrics` and `logs`, 12 partitions by default. Ingest and worker create them if
+  missing. A topic with another partition count is left alone with a warning, since changing
+  the count moves series between partitions and breaks their order.
+- One record per series. The value is `metrics.v1.MetricBatch`, the existing worker to
+  storaged contract (`__name__` becomes `metric`, the other labels are sorted). A log record
+  is a `telemetry.v1.WriteRequest` holding lines with one label set. The tenant is always the
+  authenticated one. The `batch_id` travels as a header.
+- Key: FNV-1a 64 over the tenant and the sorted labels, length-prefixed so different series
+  cannot encode alike. franz-go's murmur2 key partitioner picks the partition.
+- Ingest answers OK only once every record is acked by all in-sync replicas. Records are not
+  tied to the request's context, because franz-go fails a whole partition buffer on the first
+  record's context. `Produce` itself waits no longer than the delivery timeout: the timeout on
+  a record only covers records not yet sent, and one that was sent and never answered stays
+  buffered until the broker is back. A full buffer (records or bytes) refuses at once.
+- `--sink=memory` stays the default, so the Phase 1 demo and `/debug/sink` still work.
+  Compose uses `--sink=kafka`.
+- The worker moves to `internal/worker` so the pipeline test can run it. Per poll, per
+  partition: decode a window of records, one `Write` per tenant, mark, then commit.
+  Rebalances are blocked while a poll is processed. The revoked callback commits anything
+  still pending. If a rebalance is waiting, the worker stops at the next write boundary (at
+  once if storaged is failing), commits what was acked and rewinds the rest.
+- Why nothing is lost: every worker writes a partition in offset order, starting at or before
+  the committed offset, and the commit only advances past acknowledged records. So a sample
+  is only ever behind one already stored if it has been stored itself.
+- For 2b: the worker drops a whole write (up to about 1 MiB of one tenant's records) when
+  storaged answers `InvalidArgument`. Today that only happens for a missing batch. Before
+  storaged validates data, it must refuse only the bad series, or the worker must split.
