@@ -142,6 +142,10 @@ func New(cfg Config, opts Options) (*Agent, error) {
 
 	a.in = make(chan item.Item, inputBuffer)
 	a.emitter = item.NewEmitter(a.in, a.metrics)
+	if cfg.SendWorkers > 1 {
+		a.log.Warn("--send-workers above 1 can deliver batches out of order; storage that keeps each series in time order would drop the late samples",
+			"send_workers", cfg.SendWorkers)
+	}
 	mem := queue.NewMemory(cfg.QueueMaxBatches, cfg.QueueMaxBytes, a.metrics)
 	a.queue = mem
 	if cfg.SpillDir != "" {
@@ -343,6 +347,10 @@ func (a *Agent) leftover(b *queue.Batch) {
 		err := a.spill.Store(b, queue.SpillShutdown)
 		if err == nil {
 			a.spilledLeft.Add(1)
+			return
+		}
+		if errors.Is(err, queue.ErrSpillFull) {
+			a.metrics.DropBatch("spill_full", b.Samples, b.Logs)
 			return
 		}
 		a.log.Error("could not spill an unsent batch, dropping it", "error", err, "samples", b.Samples, "logs", b.Logs)

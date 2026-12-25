@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,8 +10,6 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/proto"
-
-	"watchtower/internal/testutil"
 )
 
 // ticking returns a clock that moves forward a second per call, so file names
@@ -281,7 +280,7 @@ func TestMemoryOverflowGoesToDiskInsteadOfBeingDropped(t *testing.T) {
 		t.Errorf("spilled = %v", got)
 	}
 
-	// Memory first (the newest), then the disk (oldest first).
+	// Oldest first: the three on disk, then the two still in memory.
 	ctx := context.Background()
 	var got []string
 	for i := 0; i < 5; i++ {
@@ -291,7 +290,7 @@ func TestMemoryOverflowGoesToDiskInsteadOfBeingDropped(t *testing.T) {
 		}
 		got = append(got, b.Req.BatchId)
 	}
-	if want := "4 5 1 2 3"; strings.Join(got, " ") != want {
+	if want := "1 2 3 4 5"; strings.Join(got, " ") != want {
 		t.Errorf("order = %v, want %s", got, want)
 	}
 }
@@ -315,7 +314,7 @@ func TestOverflowIsDroppedAndCountedWhenTheDiskCannotTakeIt(t *testing.T) {
 	}
 }
 
-func TestPopWaitsForNewWorkAndReplaysOldWorkFirstWhenMemoryIsEmpty(t *testing.T) {
+func TestPopReplaysAnEarlierRunsBatchesThenWaitsForNewWork(t *testing.T) {
 	f := newFixture()
 	sp := openSpill(t, f, t.TempDir(), 1<<20)
 	if err := sp.Store(batch("old", 1, 0), SpillShutdown); err != nil { // as if left by an earlier run
@@ -327,7 +326,7 @@ func TestPopWaitsForNewWorkAndReplaysOldWorkFirstWhenMemoryIsEmpty(t *testing.T)
 	defer cancel()
 	b, err := q.Pop(ctx)
 	if err != nil || b.Req.BatchId != "old" {
-		t.Fatalf("got %v %v: a batch from an earlier run should be replayed when nothing else is queued", b, err)
+		t.Fatalf("got %v %v: a batch from an earlier run should be replayed", b, err)
 	}
 
 	// Now both are empty: Pop blocks until something is pushed.
@@ -356,27 +355,152 @@ func TestPopWaitsForNewWorkAndReplaysOldWorkFirstWhenMemoryIsEmpty(t *testing.T)
 	}
 }
 
-func TestAfterCloseOnlyMemoryIsDrainedAndTheDiskIsLeftAlone(t *testing.T) {
+func popIDs(t *testing.T, q *Spilled, n int) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var got []string
+	for i := 0; i < n; i++ {
+		b, err := q.Pop(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, b.Req.BatchId)
+	}
+	return strings.Join(got, " ")
+}
+
+func TestAfterCloseBatchesStillLeaveOldestFirst(t *testing.T) {
 	f := newFixture()
-	sp := openSpill(t, f, t.TempDir(), 1<<20)
-	q := NewSpilled(NewMemory(1, 1<<20, f.m), sp)
-	q.Push(batch("1", 1, 0))
-	q.Push(batch("2", 1, 0)) // 1 goes to disk
+	q := NewSpilled(NewMemory(1, 1<<20, f.m), openSpill(t, f, t.TempDir(), 1<<20))
+	for _, id := range []string{"1", "2", "3"} {
+		q.Push(batch(id, 1, 0))
+	}
 	q.Close()
 
-	b, err := q.Pop(context.Background())
-	if err != nil || b.Req.BatchId != "2" {
-		t.Fatalf("got %v %v", b, err)
+	if got := popIDs(t, q, 3); got != "1 2 3" {
+		t.Errorf("order = %s: a shutdown must not send new data ahead of the backlog", got)
 	}
-	testutil.Eventually(t, 5*time.Second, func() bool {
-		_, err := q.Pop(context.Background())
-		return err == ErrClosed
-	}, "Pop should report the queue closed without replaying the disk")
-	if q.SpillLen() != 1 {
-		t.Error("the batch on disk must stay there for the next run")
+	if _, err := q.Pop(context.Background()); err != ErrClosed {
+		t.Errorf("err = %v, want ErrClosed", err)
 	}
-	if len(q.Drain()) != 0 {
-		t.Error("Drain returns only what is in memory")
+}
+
+func TestPopLeavesTheDiskAloneOnceTheContextHasEnded(t *testing.T) {
+	f := newFixture()
+	q := NewSpilled(NewMemory(1, 1<<20, f.m), openSpill(t, f, t.TempDir(), 1<<20))
+	q.Push(batch("1", 1, 0))
+	q.Push(batch("2", 1, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if b, err := q.Pop(ctx); err != context.Canceled {
+		t.Fatalf("got %v %v, want context.Canceled", b, err)
+	}
+	if q.SpillLen() != 1 || q.Len() != 1 {
+		t.Errorf("disk %d, memory %d: nothing may be taken after the deadline", q.SpillLen(), q.Len())
+	}
+}
+
+// At shutdown the batch being sent is written back after newer ones have already
+// reached the disk. It must go back in front of them.
+func TestABatchPutBackAtShutdownKeepsItsPlace(t *testing.T) {
+	f := newFixture()
+	dir := t.TempDir()
+	q := NewSpilled(NewMemory(1, 1<<20, f.m), openSpill(t, f, dir, 1<<20))
+	q.Push(batch("1", 1, 0))
+	inFlight, err := q.Pop(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Push(batch("2", 1, 0))
+	q.Push(batch("3", 1, 0)) // 2 goes to disk while 1 is being sent
+	q.Close()
+
+	if err := q.Spill().Store(inFlight, SpillShutdown); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range q.Drain() {
+		if err := q.Spill().Store(b, SpillShutdown); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next := NewSpilled(NewMemory(1, 1<<20, f.m), openSpill(t, f, dir, 1<<20))
+	next.Push(batch("4", 1, 0))
+	if got := popIDs(t, next, 4); got != "1 2 3 4" {
+		t.Errorf("order after a restart = %s, want 1 2 3 4", got)
+	}
+}
+
+func TestAPutBackBatchIsTheOneDroppedWhenTheDiskIsFullOfNewerOnes(t *testing.T) {
+	f := newFixture()
+	size := int64(spillHeaderLen) + int64(proto.Size(batch("1", 10, 0).Req))
+	q := NewSpilled(NewMemory(1, 1<<20, f.m), openSpill(t, f, t.TempDir(), size))
+	q.Push(batch("1", 10, 0))
+	inFlight, err := q.Pop(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Push(batch("2", 10, 0))
+	q.Push(batch("3", 10, 0)) // 2 fills the disk
+
+	if err := q.Spill().Store(inFlight, SpillShutdown); err != ErrSpillFull {
+		t.Fatalf("err = %v, want ErrSpillFull: the oldest batch is the one to drop", err)
+	}
+	if got := popIDs(t, q, 2); got != "2 3" {
+		t.Errorf("order = %s", got)
+	}
+}
+
+func TestBatchesFromAnEarlierRunStayOldestWhenTheClockWentBackwards(t *testing.T) {
+	f := newFixture()
+	dir := t.TempDir()
+	open := func(at time.Time) *Spill {
+		s, err := OpenSpill(dir, 1<<20, f.m, nil, WithSpillClock(func() time.Time { return at }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if err := open(time.Unix(2_000_000_000, 0)).Store(batch("old", 1, 0), SpillShutdown); err != nil {
+		t.Fatal(err)
+	}
+
+	q := NewSpilled(NewMemory(1, 1<<20, f.m), open(time.Unix(1_000_000_000, 0)))
+	q.Push(batch("new1", 1, 0))
+	q.Push(batch("new2", 1, 0))
+	if got := popIDs(t, q, 3); got != "old new1 new2" {
+		t.Errorf("order = %s", got)
+	}
+}
+
+// A batch being evicted is briefly in neither tier. Popping at that moment must
+// not let a newer one past it.
+func TestOrderHoldsWhilePushingAndPoppingAtOnce(t *testing.T) {
+	const n = 150
+	f := newFixture()
+	q := NewSpilled(NewMemory(2, 1<<20, f.m), openSpill(t, f, t.TempDir(), 1<<20))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < n; i++ {
+			q.Push(batch(fmt.Sprintf("%04d", i), 1, 0))
+		}
+		q.Close()
+	}()
+	defer func() { <-done }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for i := 0; i < n; i++ {
+		b, err := q.Pop(ctx)
+		if err != nil {
+			t.Fatalf("after %d batches: %v", i, err)
+		}
+		if want := fmt.Sprintf("%04d", i); b.Req.BatchId != want {
+			t.Fatalf("got batch %s, want %s", b.Req.BatchId, want)
+		}
 	}
 }
 
@@ -395,4 +519,37 @@ func TestPopReturnsWhenTheContextEnds(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Pop ignored its context")
 	}
+}
+
+// The same, forced: stop an eviction halfway and ask for a batch.
+func TestPopWaitsForAnEvictionInProgress(t *testing.T) {
+	f := newFixture()
+	sp := openSpill(t, f, t.TempDir(), 1<<20)
+	mem := NewMemory(1, 1<<20, f.m)
+	q := NewSpilled(mem, sp)
+	evicting, release := make(chan struct{}), make(chan struct{})
+	mem.OnEvict(func(b *Batch) bool {
+		close(evicting)
+		<-release
+		return sp.Store(b, SpillOverflow) == nil
+	})
+
+	q.Push(batch("1", 1, 0))
+	pushed := make(chan struct{})
+	go func() { defer close(pushed); q.Push(batch("2", 1, 0)) }() // evicts 1
+	<-evicting
+
+	got := make(chan string, 1)
+	go func() { got <- popIDs(t, q, 1) }()
+	select {
+	case id := <-got:
+		t.Errorf("Pop returned batch %s while an older one was on its way to disk", id)
+		close(release)
+	case <-time.After(200 * time.Millisecond):
+		close(release)
+		if id := <-got; id != "1" {
+			t.Errorf("got batch %s, want 1", id)
+		}
+	}
+	<-pushed
 }

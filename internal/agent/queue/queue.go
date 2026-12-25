@@ -22,6 +22,10 @@ type Batch struct {
 	Size    int // encoded size in bytes
 	Samples int
 	Logs    int
+
+	// order is the batch's age for a disk-backed queue: lower is older. It stays
+	// with the batch on its way to disk and back. Zero until the queue sets it.
+	order uint64
 }
 
 // NewBatch measures req.
@@ -146,11 +150,30 @@ func (q *Memory) TryPop() (*Batch, bool) {
 	return b, true
 }
 
-// Closed reports whether Close has been called.
-func (q *Memory) Closed() bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.closed
+// Wait blocks until there is something to pop, without taking it. Like Pop it
+// returns ErrClosed once the queue is closed and empty.
+func (q *Memory) Wait(ctx context.Context) error {
+	for {
+		q.mu.Lock()
+		n, closed := len(q.batches), q.closed
+		if n > 0 {
+			q.signal() // nothing was taken, so pass the wake-up on
+		}
+		q.mu.Unlock()
+		if n > 0 {
+			return nil
+		}
+		if closed {
+			return ErrClosed
+		}
+
+		select {
+		case <-q.wake:
+		case <-q.closedCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (q *Memory) Pop(ctx context.Context) (*Batch, error) {

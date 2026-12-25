@@ -166,7 +166,7 @@ func ParseFlags(args []string, getenv func(string) string, errOut io.Writer) (Co
 	fs.DurationVar(&cfg.BatchFlushInterval, "batch-flush-interval", cfg.BatchFlushInterval, "seal a non-empty batch at least this often")
 	fs.StringVar(&cfg.Compression, "compression", cfg.Compression, "gzip, zstd or none")
 	fs.DurationVar(&cfg.SendTimeout, "send-timeout", cfg.SendTimeout, "timeout of one send attempt")
-	fs.IntVar(&cfg.SendWorkers, "send-workers", cfg.SendWorkers, "concurrent senders; 1 keeps batches in order")
+	fs.IntVar(&cfg.SendWorkers, "send-workers", cfg.SendWorkers, "concurrent senders; keep at 1, since more can deliver batches out of order")
 	fs.DurationVar(&cfg.BackoffBase, "backoff-base", cfg.BackoffBase, "first retry delay ceiling")
 	fs.DurationVar(&cfg.BackoffCap, "backoff-cap", cfg.BackoffCap, "longest retry delay")
 	fs.IntVar(&cfg.QueueMaxBatches, "queue-max-batches", cfg.QueueMaxBatches, "batches the queue holds before dropping the oldest")

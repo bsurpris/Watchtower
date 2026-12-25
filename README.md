@@ -147,7 +147,7 @@ value or repeat.
 | `--batch-flush-interval` | `1s` | Seal a non-empty batch at least this often |
 | `--compression` | `zstd` | `gzip`, `zstd` or `none` |
 | `--send-timeout` | `5s` | Timeout of one send attempt (not of the whole retry loop) |
-| `--send-workers` | `1` | Concurrent senders. 1 keeps one agent's batches in order |
+| `--send-workers` | `1` | Concurrent senders. Keep it at 1: with more, batches can arrive out of order (see [Delivery semantics](#delivery-semantics)) |
 | `--backoff-base` | `100ms` | First retry delay ceiling. Delays are random in `[0, min(cap, base*2^attempt))` |
 | `--backoff-cap` | `30s` | Longest retry delay. Also the cap of the gRPC channel's own reconnect backoff |
 | `--queue-max-batches` | `256` | Queue bound, in batches. When full, the oldest batch is dropped |
@@ -280,10 +280,12 @@ queue does not mean losing data:
   instead (`agent_spilled_batches_total{reason="overflow"}`).
 * **Shutdown.** Batches still unsent when `--shutdown-timeout` runs out, including the one
   that was in flight, are written to disk instead of being counted as `shutdown` drops.
-* **Replay.** The sender takes batches from memory first, then the oldest from disk. That
-  covers both "on startup" and "whenever the memory queue drains". After a shutdown signal
-  the disk is not replayed, so a big backlog cannot hold up the exit.
-* **Format.** One file per batch, `<unix nanos>-<seq>.batch`: a 24-byte header (magic, the
+* **Replay.** Batches leave oldest first: everything on disk before anything in memory, on
+  startup and after an outage alike, so new data waits behind the backlog. After a shutdown
+  signal the sender carries on in that order until `--shutdown-timeout`, and what is left
+  stays on disk for the next run.
+* **Format.** One file per batch, named `<age>.batch` (when the batch was queued, in
+  nanoseconds, always higher than any before it): a 24-byte header (magic, the
   sample and log counts, the payload length and two CRC-32C checksums) followed by the
   `WriteRequest` as protobuf. Files are written under a `.tmp` name, synced, and renamed,
   with mode 0600 in a 0700 directory. The `batch_id` is preserved, so ingest's dedup still
@@ -294,7 +296,8 @@ queue does not mean losing data:
   header is intact.
 
 Writing a batch to disk happens on the batcher's goroutine (a few milliseconds with the
-sync), so an overflow briefly slows collection down instead of dropping data.
+sync), so an overflow briefly slows collection down instead of dropping data. The sender
+waits for that write too, so that no newer batch slips ahead of the one being written.
 
 ## Delivery semantics
 
@@ -303,8 +306,12 @@ retried until ingest says OK, so a lost response means the batch is sent again, 
 same `batch_id`. Ingest remembers recent ids and answers `duplicate=true` without producing
 again. That memory is per ingest process and bounded, so a restart of ingest, or a retry
 after more than `--dedup-ttl`, can produce a batch twice. The consumer must tolerate that.
-There is no ordering guarantee across batches (and with `--send-workers` above 1, none
-within one agent either).
+
+**Order.** With `--send-workers 1` (the default) an agent sends its batches oldest first,
+one at a time, so each series arrives in time order. Storage that drops samples no newer
+than what it has (planned for Phase 2) relies on this. A retry can repeat an earlier batch,
+which is a duplicate and not new data. With more send workers the order is lost, and there
+is none between two agents writing the same series.
 
 **The accounting.** An item is *accepted* the moment an input puts it into the agent's
 input channel, and `agent_items_collected_total` counts it then. From there it has exactly
@@ -353,8 +360,9 @@ produce, and the rest are cut off after `--shutdown-timeout`.
 * **The spill is not a write-ahead log.** Batches reach the disk only when memory overflows
   or at a graceful shutdown. A crash still loses what was in memory. A spilled batch is
   deleted from disk when it is taken to be sent, not when it is acknowledged.
-* **Spilled data is replayed out of order** (memory first, then the oldest on disk), and
-  only once memory is empty, so under constant overload the backlog on disk waits.
+* **A backlog delays new data.** Batches leave oldest first, so after an outage the newest
+  metrics arrive last, and while the agent produces faster than it can send, every batch
+  goes through the disk.
 * **Log offsets are not persisted.** A restarted agent reads each file from its current
   end. Lines written in between are not collected.
 * **The tailer buffers a whole line in memory** before it can be cut (a property of
@@ -405,7 +413,7 @@ loopback port with real agents against it:
 2. ingest killed mid-stream and restarted on the same address: retries back off with
    growing gaps, and everything produced during the outage is delivered
 3. an outage longer than the queue: drops are counted, and delivered + dropped == produced
-   (and with `--spill-dir`: nothing is dropped, the overflow is replayed)
+   (and with `--spill-dir`: nothing is dropped, the overflow is replayed, oldest first)
 4. sink down and up: the agent never sees OK for a batch the sink does not hold
 5. throttling isolation between two tenants
 6. duplicate `batch_id`

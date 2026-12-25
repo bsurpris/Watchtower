@@ -78,7 +78,12 @@ tests, loadgen, demo, README, M6 spill only if everything else is done.
 18. M6, the disk spill, is a second tier behind `queue.Queue` (`queue.Spilled`), so nothing
     else in the agent changed except where it is built. Decisions: one file per batch with a
     header that carries the item counts, so even a rotted batch is counted item for item; the
-    oldest file is deleted to stay under `--spill-max-bytes` (added flag); replay is oldest
-    first and only while the memory queue is empty; after Close the disk is not replayed, so a
-    big backlog cannot delay shutdown. A spilled batch is deleted when taken, not when
-    acknowledged, which matches what a crash does to a batch in flight from memory.
+    oldest file is deleted to stay under `--spill-max-bytes` (added flag). A spilled batch is
+    deleted when taken, not when acknowledged, which matches what a crash does to a batch in
+    flight from memory.
+19. Batches leave the agent oldest first, the disk before memory, including during the
+    shutdown drain. M6 first sent memory first (fresh data ahead of the backlog), but Phase 2
+    storage drops `ts <= lastTs` per series, which would have thrown the whole backlog away.
+    This replaces M6's "replay whenever the memory queue drains": replay does not wait for
+    that. The cost is that new data waits behind a backlog. `--send-workers` above 1 also
+    reorders; the agent warns about it rather than refusing it.

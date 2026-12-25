@@ -43,12 +43,14 @@ type recordingSink struct {
 	mu       sync.Mutex
 	batches  map[string]counts // tenant + "/" + batch_id
 	accepted int               // successful Produce calls
+	newest   map[string]int64  // newest timestamp received, by tenant and series
+	late     int               // samples that arrived after a newer one of their series
 }
 
 type counts struct{ samples, logs int64 }
 
 func newRecordingSink() *recordingSink {
-	return &recordingSink{MemorySink: sink.NewMemory(sink.MemoryOptions{TrackBatchIDs: true}), batches: map[string]counts{}}
+	return &recordingSink{MemorySink: sink.NewMemory(sink.MemoryOptions{TrackBatchIDs: true}), batches: map[string]counts{}, newest: map[string]int64{}}
 }
 
 func (r *recordingSink) Produce(ctx context.Context, tenant string, req *telemetryv1.WriteRequest) error {
@@ -61,10 +63,34 @@ func (r *recordingSink) Produce(ctx context.Context, tenant string, req *telemet
 	}
 	c.logs = int64(len(req.GetLogs()))
 	r.mu.Lock()
+	if _, again := r.batches[tenant+"/"+req.GetBatchId()]; !again { // a redelivery is not reordering
+		r.checkOrder(tenant, req)
+	}
 	r.batches[tenant+"/"+req.GetBatchId()] = c
 	r.accepted++
 	r.mu.Unlock()
 	return nil
+}
+
+// checkOrder counts the samples a store that keeps each series in time order
+// (dropping what is older than what it has) would throw away. r.mu is held.
+func (r *recordingSink) checkOrder(tenant string, req *telemetryv1.WriteRequest) {
+	for _, s := range req.GetSeries() {
+		key := tenant + fmt.Sprint(s.GetLabels()) // fmt prints a map with sorted keys
+		for _, smp := range s.GetSamples() {
+			if smp.GetTsMs() < r.newest[key] {
+				r.late++
+				continue
+			}
+			r.newest[key] = smp.GetTsMs()
+		}
+	}
+}
+
+func (r *recordingSink) lateSamples() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.late
 }
 
 // distinct is what the sink holds for tenant, counting each batch_id once.
